@@ -453,12 +453,13 @@ The single most defensible long-term asset is the corpus of **user behavior on i
 | `audience_profile_set` / `_changed` | user creates or edits an audience profile | audience taxonomy data |
 | `feedback_thumb` | post-export rating prompt | binary signal per deck + free-text comment |
 
-**Where each signal lands:**
+**Where each signal lands** (full architecture in `docs/data-posture-and-eval.md`):
 
-1. **PostHog** (browser + server SDK) — primary product-analytics warehouse. Behavior funnels, retention, feature adoption. Identified by `user_id` (not email) once signed in.
-2. **`feedback_events` table** in Aurora — append-only, partitioned by month and `org_id`, row-level security on. The orchestrator's `feedback_emit` host tool writes here on every agent-observed event; the FastAPI layer writes here on every UI-observed event. Single source of truth for derived datasets and replay.
-3. **LangSmith dataset (`confitt-eval/<version>`)** — automated upload of `(input_state, output_decision, user_label)` tuples extracted from `feedback_events`. Every model/prompt change runs against this corpus; regressions fail the deploy. This is the **proprietary eval moat** referenced in IP Tier 1.
-4. **`conference_corpus` table** in Aurora — aggregated, anonymized rollups per `conference_id` (name + year): commonly-accepted themes (with co-occurrence weights), recurring speaker→topic mappings, recap-blog graph, theme evolution year-over-year. Built nightly from `feedback_events` + `external_notes` across all users **with the TOS clause authorizing aggregated training**. Fed back into the `external-search-agent` and `theme-discovery-agent` as priors — so by NeurIPS year 3, Confitt knows "this is a 'scaling' conference" before any user uploads anything.
+1. **PostHog** (browser + server SDK) — primary product-analytics UX. Behavior funnels, retention, feature adoption. Identified by hashed `user_id` once signed in. **Not the training-data store** — PostHog is the dashboarding surface, Aurora is the source of truth.
+2. **`feedback_events` + `agent_run_transcripts` + `decision_snapshots` + `outcome_signals` tables** in Aurora — the four-table foundation of training-grade capture. Append-only, partitioned by month and `org_id`, RLS on, **indefinite retention** for TOS-eligible runs. Aurora is the system of record because **LangSmith trace retention is short (14–90 days)** and we cannot fine-tune on data we don't own. Every transcript row carries a `langsmith_trace_id` so you can pivot to the LangSmith UI while it still has the trace; once LangSmith expires it, the Aurora row remains the source of truth. See `docs/data-posture-and-eval.md` for the full schema and replay design.
+3. **S3 Parquet warehouse** mirrored from Aurora via CDC — long-term archival + substrate for analyst queries (Athena) and dbt-curated dimensional tables (Aurora read replica). The query surface for dataset construction.
+4. **`datasets` registry** + **LangSmith dataset mirrors** — five immutable, semver-versioned dataset families (validation / regression / training / adversarial / golden). Aurora owns the manifest; LangSmith mirrors the rows for eval-orchestration UX. Every model/prompt change runs against the regression and adversarial datasets; CI blocks merge on regression. The **proprietary eval moat** referenced in IP Tier 1 lives here.
+5. **`conference_corpus` table** in Aurora — aggregated, k≥5-anonymized rollups per `conference_id`: commonly-accepted themes (with co-occurrence weights), recurring speaker→topic mappings, recap-blog graph, theme evolution year-over-year. Built nightly from `feedback_events` + `decision_snapshots` + `external_notes` across all users **with the TOS clause authorizing aggregated training**. Fed back into the `external-search-agent` and `theme-discovery-agent` as priors — so by NeurIPS year 3, Confitt knows "this is a 'scaling' conference" before any user uploads anything.
 
 **Host-side tools** for the agent: `feedback_emit(event_type, payload)` (writes to `feedback_events` + PostHog server-side capture), `conference_corpus_read(conference_id)` (returns the priors; sub-agents like `theme-discovery-agent` and `external-search-agent` call this at the start of every run).
 
@@ -468,7 +469,10 @@ The single most defensible long-term asset is the corpus of **user behavior on i
 - The `conference_corpus` derivation pipeline strips per-user attribution and applies k-anonymity (k≥5) before promoting a theme into the corpus.
 - A user-level delete (GDPR/CCPA right-to-delete) purges their `feedback_events` rows, but **does not retroactively un-train** the `conference_corpus` rollups (the TOS clause must make this explicit; rollups are aggregate statistics, not personal data).
 
-**Cross-reference:** the IP-strategy posture lives in `docs/ip-strategy.md` (created Phase 0, not part of this plan). This section is the architectural footprint that makes Tier-1 items 1, 2, 3, and 8 in that doc actually capturable.
+**Cross-references:**
+- The IP-strategy posture lives in `docs/ip-strategy.md` (created Phase 0, not part of this plan). This section is the architectural footprint that makes Tier-1 items 1, 2, 3, and 8 in that doc actually capturable.
+- The full data-posture, eval-harness design, and year-2 fine-tuning roadmap (quality classifier, fine-tuned theme-discovery sub-agent, retrieval-augmented generation, DPO on theme proposals) live in `docs/data-posture-and-eval.md`. Read that document before making changes to the capture schema, the dataset registry, or the eval-runner deploy gate — the architectural choices there are deliberate and reversing them retroactively is expensive.
+- Year-2 in-housing economics for the data-warehouse stack (Athena + dbt now → Snowflake/Databricks later) are in `docs/cost-reduction-roadmap.md`.
 
 ### 4. Data model (Aurora Postgres)
 
@@ -486,6 +490,13 @@ Core tables (Alembic-managed):
 - `user_memories` (user_id, namespace, key, value_jsonb, embedding vector(1536), ttl, updated_at) — long-term memory; partitioned by `user_id` hash
 - `templates` (user_id, name, source=`builtin`|`uploaded`, spec_jsonb {palette, type_scale, masters, layouts, rules}, preview_s3_key) — reusable design templates
 - `feedback_events` (org_id, user_id, project_id, run_id, event_ts, event_type, payload_jsonb, content_hash) — append-only data-flywheel signal store; **partitioned by month** + hash-sub-partitioned by `org_id`; row-level security on. The single source of truth for derived eval datasets and the `conference_corpus` rollup pipeline.
+- `agent_run_transcripts` (transcript_id, run_id, ts, seq, parent_seq, source, kind, model_version, prompt_template_version, harness_profile, sub_agent, payload_jsonb, payload_hash, langsmith_trace_id, cost/token/latency cols) — **immutable, append-only, indefinitely retained** record of every prompt, completion, tool call, tool result, state delta, interrupt, and resume. Aurora is the system of record because LangSmith trace retention is short (14–90d); this table is what makes year-2 fine-tuning legally and operationally possible. Partitioned by month + `org_id`. See `docs/data-posture-and-eval.md` for the full rationale.
+- `decision_snapshots` (snapshot_id, run_id, decision_kind, state_pointer→S3, candidates_jsonb, chosen_jsonb, user_response_jsonb, user_response_ts) — captures every interrupt-mediated decision *with all the candidates the agent considered but the user didn't pick*. Counterfactuals are training gold for a "predict which candidate the user will pick" classifier (Year 2 differentiator #1).
+- `outcome_signals` (outcome_id, decision_id→`decision_snapshots`, attribution_window_days, signal_kind, signal_value_jsonb, weight) — lagged outcome attribution (deck shared, recipient viewed, theme reused in follow-up project, user returned within 90d). Populated by a daily attribution job that joins fresh `feedback_events` back to originating decisions.
+- `quality_labels` (label_id, target_kind, target_id, rubric_version, source, label_value_jsonb, confidence, ts, labeler_id) — every implicit / semi-explicit / explicit / comparative / expert label with provenance. Multiple labels per target are kept; training pipelines compute weighted ensembles using `confidence` and source priors.
+- `datasets` (dataset_id, name, version, purpose, source_query, manifest_s3_key, row_count, langsmith_dataset_id, retention_until) — **immutable, semver-versioned** dataset registry. Five purposes: validation / regression / training / adversarial / golden. Each version's source rows are content-hashed in an S3 manifest so historical eval comparisons remain valid forever.
+- `eval_runs` (eval_run_id, dataset_id, model_version, prompt_template_version, harness_profile, triggered_by, scores_jsonb, per_row_scores_s3_key, langsmith_experiment_id, passed_gate) — every eval invocation (CI / manual / scheduled cron). The merge gate reads this table.
+- `model_versions` and `prompt_versions` — registries that record every model identifier and every prompt template version we deploy, with provider info, training-dataset version (for fine-tuned models), and deploy/retire timestamps. End-to-end lineage from "this prediction" → "the model that produced it" → "the dataset version that approved it" → "the source rows in that dataset".
 - `conference_corpus` (conference_id, year, theme_text, theme_embedding vector(1536), co_occurring_themes_jsonb, supporting_evidence_refs_jsonb, support_count, last_built_at) — aggregated, **k-anonymized (k≥5)** cross-user knowledge per conference. Read at run-start by `external-search-agent` and `theme-discovery-agent` as priors. Built nightly by an Aurora-side rollup job from `feedback_events` + `external_notes` artifacts under the TOS clause authorizing aggregated training.
 - `deck_shares` (deck_id, share_token, audience, expires_at, password_hash?, view_count, last_viewed_at) — public/external share links (Stage 5; schema laid down in Phase 0 so the foreign-key shape is stable).
 - `organizations` includes `stripe_customer_id` and `stripe_subscription_id` columns from day one (NULL until Stage 2) so we don't retro-migrate when billing lands.
@@ -494,7 +505,8 @@ Core tables (Alembic-managed):
 
 Modules:
 - **network**: VPC, 2 AZs, public/private subnets, NAT, VPC endpoints (S3, Bedrock, Textract, Transcribe). SES endpoint dropped from Stage-1 default (we send via Resend over public HTTPS); add it back if SES fallback is ever activated.
-- **data**: Aurora Postgres cluster, S3 buckets (`uploads`, `artifacts`, `decks`, `shared-decks` for public share links), KMS keys, Secrets Manager entries (WorkOS, Anthropic, LangGraph Cloud, Resend, PostHog, Sentry; Stripe added Stage 2).
+- **data**: Aurora Postgres cluster (writer + read replica from Phase 0; the replica is the dbt query target), S3 buckets (`uploads`, `artifacts`, `decks`, `shared-decks`, `data-warehouse/` for Parquet CDC mirror partitioned by table+month, `state-snapshots/` for `decision_snapshots.state_pointer` blobs), KMS keys, Secrets Manager entries (WorkOS, Anthropic, LangGraph Cloud, Resend, PostHog, Sentry; Stripe added Stage 2).
+- **data-warehouse**: Glue catalog over the Parquet mirror, Athena workgroup with per-org cost tags, dbt project skeleton (`dbt/` workspace with the `dim_user`, `dim_conference`, `fact_decisions`, `fact_outcomes`, `agg_quality_by_dimension` model stubs), CDC pipeline from Aurora to S3 (DMS or Debezium-on-MSK; pick the one with lower ops in Stage 1).
 - **compute**: ECS Fargate service for FastAPI behind an internal ALB. **No LangGraph compute** in Stage 1 — the agent runs on LangGraph Cloud. The `compute/langgraph_self_hosted/` module (Helm/ECS bundle for the LangGraph Platform OSS) is present, tested in CI via `terraform validate`, and gated behind a `enable_langgraph_self_hosted = false` variable; flipping it to `true` is the Stage 3 enterprise pivot.
 - **external/langgraph_cloud_connector**: stores the LangGraph Cloud workspace URL + API key in SSM, configures the outbound webhook signing secret, and emits a Datadog/Grafana synthetic that pings LangGraph Cloud's health endpoint.
 - **external/resend**: provisions the Resend domain identity records (DKIM, SPF, DMARC) on Route53 for the transactional sending subdomain (e.g. `mail.confitt.<tld>`).
@@ -858,17 +870,20 @@ Phases 0–4 below all live inside **Stage 1** (year 1, single-tenant multi-cust
 **Phase 0 — Scaffolding (this branch)** *[Stage 1]*
 1. Initialize Nx workspace, pnpm + uv, base configs.
 2. Stand up empty `apps/web`, `apps/api`, `apps/agent` with hello-world endpoints / pages.
-3. Terraform bootstrap (state backend) + `network` + `data` + `external/langgraph_cloud_connector` + `external/resend` modules in `dev`.
+3. Terraform bootstrap (state backend) + `network` + `data` + `data-warehouse` + `external/langgraph_cloud_connector` + `external/resend` modules in `dev`.
 4. Wire PostHog (browser + server SDK), Sentry, Resend, LangGraph Cloud connector — all reachable, even with no real traffic.
-5. Lay down the `feedback_events` and `conference_corpus` tables (empty) so the schema is fixed before any users exist.
-6. CI green.
+5. Lay down the **eight** training-grade tables empty: `feedback_events`, `conference_corpus`, `agent_run_transcripts`, `decision_snapshots`, `outcome_signals`, `quality_labels`, `datasets`, `eval_runs` (+ `model_versions`, `prompt_versions` registries). The schema must be fixed before any users exist; retrofits are expensive.
+6. Provision the `data-warehouse/` and `state-snapshots/` S3 buckets with their lifecycle policies.
+7. CI green.
 
 **Phase 1 — Auth + uploads + day-one instrumentation** *[Stage 1]*
 - WorkOS AuthKit on web, session validation in API.
 - Presigned S3 upload flow end-to-end.
 - Project CRUD + dashboard.
-- **TOS + privacy policy live** (with the aggregated-training clause) before the first non-internal user signs in.
+- **TOS + privacy policy live** (with the aggregated-training, transcript-retention, and fine-tuning-rights clauses) before the first non-internal user signs in.
 - `feedback_emit` host tool and `POST /feedback_events` endpoint live and writing — even if events are limited to `project_created`, `artifact_uploaded`, `dashboard_viewed`. The data-flywheel pipe must be open before the agent ships.
+- `agent_run_transcripts` write-behind queue from the OTel callback handler is wired and writing (against the stub orchestrator from Phase 0). Even with no real agent runs yet, every interaction with the stubs writes a transcript row — proves the capture path before it's load-bearing.
+- Production-eval cron stub deployed (no datasets to run against yet, but the wiring works and pages on absence-of-runs).
 
 **Phase 2 — Agent skeleton + ingest sub-agents** *[Stage 1]*
 - `deepagents` orchestrator deployed to LangGraph Cloud with the full `subagents=[...]` wiring (stubs from Phase 0 replaced by real implementations one at a time).
@@ -876,20 +891,31 @@ Phases 0–4 below all live inside **Stage 1** (year 1, single-tenant multi-cust
 - `session-summarizer-agent` produces real `SessionRecord` objects.
 - Streaming chat UI shows orchestrator thinking + sub-agent dispatch / completion events as distinct visual states.
 - `feedback_emit` instrumented from inside agent: `theme_proposed`, `theme_accepted`/`_rejected`/`_edited` events captured.
+- First `golden-v0` dataset hand-curated by founder + first eng lead — 20 examples covering the dimension matrix corners (industry vs. academic conference × engineering vs. exec audience × short vs. long deck).
+- `eval_runner` CLI exists and runs against `golden-v0`; results posted to a dashboard but not yet a deploy gate.
 
-**Phase 3 — Discovery + synthesis sub-agents + interrupts** *[Stage 1]*
+**Phase 3 — Discovery + synthesis sub-agents + interrupts + counterfactuals** *[Stage 1]*
 - `external-search-agent`, `influencer-finder-agent`, `theme-discovery-agent`, `evidence-checker-agent`, `insight-synthesizer-agent` implemented.
 - HITL interrupts surfaced in chat; Resend email fallback when user is away.
 - `deck-composer-agent`, `asset-matcher-agent`, `deck-export-agent` ship deck export (`.html` and `.pptx`, sandboxed).
-- `interrupt_resumed`, `slide_edited`, `design_proposal_chosen`, `deck_exported` events captured.
+- `interrupt_resumed`, `slide_edited`, `design_proposal_chosen`, `deck_exported`, `deck_shared`, `deck_share_viewed`, `evidence_link_opened` events captured.
+- `decision_snapshots` writes wired into every interrupt-emission path; `candidates` array always populated with the full alternative set, not just the chosen one. Counterfactuals are gold for Year-2 differentiator #1.
+- Nightly outcome-attribution job lands; `outcome_signals` rows start accumulating.
+- Replay harness (mock-tool mode) shipped with a CI smoke test.
+- First `regression-v0` dataset auto-promoted from Phase 2 production runs; `eval_runner` becomes a PR-time check (advisory; not yet blocking merge).
+- In-app `/admin/label` surface live for design partners and the internal team.
 
-**Phase 4 — Polish + corpus flywheel** *[Stage 1]*
+**Phase 4 — Polish + corpus flywheel + eval as deploy gate** *[Stage 1]*
 - Evidence appendix view; `evidence_link_opened` event captured.
 - Open-questions list output.
 - Notification preferences page.
 - `/settings/design` — browse, edit, delete saved templates and visual-style preferences.
 - Nightly `conference_corpus` rollup job goes live (with k≥5 anonymity gate); `theme-discovery-agent` and `external-search-agent` start reading priors from it.
-- First LangSmith eval dataset bootstrapped from `feedback_events`; deploy gate fails on regression against `confitt-eval/v0`.
+- `regression` and `adversarial` eval datasets become **hard merge blocks** in CI (per the contract in `docs/data-posture-and-eval.md`).
+- Production-eval cron runs every 6h against `golden`; pages on > 5% drift over 24h.
+- Live-tool replay shipped (used sparingly for golden eval and suspect-regression debug).
+- First LLM-judge calibrated against expert labels; Cohen's κ vs. expert ≥ 0.7 enforced monthly.
+- Coverage dashboard ships with the weekly Slack report (label coverage by `audience_segment × conference_type` matrix).
 
 **Phase 5+ — Future capabilities (out of scope for v1; design must accommodate)**
 - **Google Drive ingest** — OAuth-scoped per-user connector that pulls user-selected files (photos, docs, decks) directly into the project's S3 prefix as artifacts, no manual upload.
@@ -919,6 +945,15 @@ Scaffolding:
 - `apps/api/src/confitt_api/analytics/posthog.py` — PostHog server-side SDK wrapper; the `capture()` helper enforces hashed-id usage and strips raw content fields before send.
 - `apps/api/src/confitt_api/feedback/events.py` — `POST /feedback_events` endpoint + the shared `FeedbackWriter` used by both the API and the agent's `feedback_emit` host tool.
 - `apps/api/src/confitt_api/corpus/builder.py` + scheduled task — nightly Aurora-side rollup job that promotes `feedback_events` aggregates into `conference_corpus` with k-anonymity (k≥5) enforcement.
+- `apps/agent/src/confitt_agent/transcripts/writer.py` — write-behind queue from the OTel callback handler into `agent_run_transcripts`; keeps capture off the user-facing latency path.
+- `apps/agent/src/confitt_agent/decisions/snapshot.py` — captures `decision_snapshots` rows at every interrupt-emission point; serializes `candidates` (counterfactuals) + writes the full agent state to S3 under `state-snapshots/{run_id}/{snapshot_id}.json.gz`.
+- `apps/api/src/confitt_api/outcomes/attribution.py` + nightly job — joins fresh `feedback_events` (deck_shared, recipient_view, theme_reused_in_followup, user_returned) back to originating `decision_snapshots` and emits `outcome_signals` rows. Phase 3 deliverable.
+- `apps/api/src/confitt_api/labels/api.py` + `apps/web/app/admin/label/` — in-app labeling surface (feature-flagged, internal/design-partner only) that presents random samples from `decision_snapshots` and writes `quality_labels` rows. Phase 3 deliverable.
+- `apps/agent/src/confitt_agent/replay/runner.py` — `replay_run(transcript_id, target_model_version=…)` harness with mock-tool and live-tool modes. Phase 3 deliverable.
+- `tools/eval_runner/` (CLI + library) — runs a pinned model + prompt set against a named dataset version, computes scores via the LLM-judge + heuristic scorers, writes `eval_runs` rows, mirrors the experiment to LangSmith. Used by CI and by the production-eval cron. Phase 2 (advisory) → Phase 4 (deploy gate).
+- `tools/dataset_curator/` — promotes production rows into named datasets per the promotion rules (e.g., regression dataset's "shared + no thumb-down + edits < N% chars"); writes immutable manifests to S3; bumps `datasets.version`.
+- `dbt/` — dbt project rooted at the workspace root: `models/staging/` for the Parquet-mirror sources, `models/marts/` for `dim_user`, `dim_conference`, `fact_decisions`, `fact_outcomes`, `agg_quality_by_dimension`, `agg_coverage_by_segment` (the gap report).
+- Alembic migration `0002_data_posture.sql` — adds `agent_run_transcripts`, `decision_snapshots`, `outcome_signals`, `quality_labels`, `datasets`, `eval_runs`, `model_versions`, `prompt_versions` tables; partitions `agent_run_transcripts` by month + `org_id`; INSERT-only RLS policies; `tombstoned` flag column for soft-delete.
 - `apps/agent/src/confitt_agent/langgraph_cloud/client.py` — typed SDK wrapper around `langgraph-sdk` Cloud client (run create, stream, resume, cancel). Stage 1 backend.
 - `apps/web/src/lib/posthog.ts` — PostHog browser SDK initialization; identifies users by hashed id after WorkOS login.
 - `apps/agent/src/confitt_agent/otel/langgraph_callbacks.py` — LangGraph callback handler that emits `agent.{run,subagent,tool_call,llm_call,skill_load,interrupt,memory_op}` spans into the OTel exporter; tags every span with `org_id` / `user_id` / `project_id` / `run_id`
@@ -973,6 +1008,8 @@ Functional:
 5i. Data-flywheel smoke: both write paths land in the same row schema — the agent's `feedback_emit("theme_accepted", {...})` and the API's `POST /feedback_events` for the same `run_id` produce two rows in `feedback_events` and two corresponding events in PostHog (mocked SDK in test); the nightly `conference_corpus` rollup job promotes a synthetic theme into `conference_corpus` only when ≥5 distinct `org_id`s have accepted it (k-anonymity gate); the next run's `theme-discovery-agent` reads the corpus and includes the promoted theme as a prior.
 5j. Email smoke: a stub agent run emits an interrupt; the notification fanout sends via the Resend SDK (mocked); flipping `EMAIL_PROVIDER=ses` routes the same payload through the SES adapter without code changes.
 5k. LangGraph Cloud connector smoke: a Phase-0 test against a sandbox LangGraph Cloud workspace creates a run, streams two events, resumes after an interrupt, and verifies the inbound webhook is HMAC-rejected when the signature is wrong or the timestamp is older than 5 minutes.
+5l. Capture-pipeline smoke: a stub agent run that issues 3 LLM calls + 2 tool calls + 1 interrupt produces (i) 6+ rows in `agent_run_transcripts` with monotonic `seq` per run and a non-null `langsmith_trace_id` cross-referencing the LangSmith trace; (ii) 1 row in `decision_snapshots` with `candidates` containing the interrupt's full alternative set (not just the chosen one); (iii) the OTel write-behind queue does not add measurable latency (p95 < 5ms overhead). A user-level GDPR-delete test purges all four tables for a synthetic user but leaves k≥5-anonymized `conference_corpus` rows intact.
+5m. Eval-runner smoke: against a synthetic 10-row `golden-v0` dataset, `eval_runner --dataset golden-v0 --model-pin <test>` writes an `eval_runs` row with per-dimension scores, mirrors the experiment to LangSmith (mocked SDK in test), and exits non-zero when a synthetic regression is injected. Validates the wiring before the deploy gate goes live in Phase 4.
 6. `cd infra/terraform/envs/dev && terraform init && terraform plan` — produces a plan with no errors against a sandbox AWS account.
 7. Run `nx affected -t test` from a clean checkout in CI; CI passes.
 
