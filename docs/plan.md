@@ -13,13 +13,13 @@ This plan establishes the monorepo, the agentic core (LangChain `deepagents`), t
 | Repo | Monorepo, Nx workspace, branch `claude/confitt-agentic-platform-BjFkF` |
 | Frontend | Next.js (App Router) + TypeScript — chosen as lowest-maintenance React option in 2026 (large community, first-class WorkOS AuthKit support, defaults handle SSR/routing/data fetching) |
 | API | FastAPI (Python 3.13) |
-| Agent runtime | LangChain `deepagents` (**v0.6+**) on **LangGraph Platform**, self-hosted in AWS |
+| Agent runtime | LangChain `deepagents` (**v0.6+**) on **LangGraph Cloud Plus** (managed, Stage 1). Self-hosted path retained in Terraform (`compute/langgraph_self_hosted/`) and activated only when an enterprise customer demands single-tenant deployment (Stage 3). Rationale: solo-engineer leverage — managed buys back 5–10 ops hours/month and gives LangGraph Studio for free, which is the primary tool for diagnosing bad-deck runs without tailing CloudWatch. |
 | Agent capabilities | **Sub-agents** (dynamic dispatch) + **Skills** (`SkillsMiddleware` progressive disclosure) + **CodeInterpreterMiddleware** (in-process QuickJS runtime, v0.6) + **Sandboxes** (Modal, for heavy/Python execution) + **virtual filesystem** with pluggable backend |
 | Checkpointer | **DeltaChannel** (v0.6) for 10–100× smaller checkpoint storage on long agent runs |
 | Streaming | **Typed stream projections** (v0.6): messages / tool-calls / sub-agents / custom events as separate channels |
 | Sandbox provider | **Modal** (gVisor isolation, GPU optional for OCR post-processing); fallback abstraction so we can switch to Daytona or LangSmith microVM sandboxes |
 | Observability | **OpenTelemetry** end-to-end; sinks: **LangSmith** (agent traces, eval, replay), **Grafana Cloud** (Tempo/Mimir/Loki — ops single pane), **CloudWatch** (AWS-native + alarm source), **Sentry** (frontend + Python exceptions). PII redacted at the collector by default. See **Distributed observability layer** section for the full topology. |
-| Sandbox topology | Agent runs on LangGraph Platform; sandbox invoked as a **remote tool** (recommended pattern — credentials stay outside the sandbox) |
+| Sandbox topology | Agent runs on LangGraph Cloud; sandbox invoked as a **remote tool** (recommended pattern — credentials stay outside the sandbox). LangGraph Cloud's outbound webhook signs every callback into our FastAPI with HMAC-SHA256 (see Security model). |
 | LLM | Provider-abstracted: Bedrock + direct Anthropic API + OpenAI behind one `LLMProvider` interface |
 | Harness profiles | v0.6 per-model tuning; default profile is Claude (Bedrock or Anthropic). **OpenAI** profile available for sub-agents where GPT does the job cheaper or with better tool-calling latency (e.g. `evidence-checker-agent`, schema-tight `session-summarizer-agent`). Open-weight profiles (Kimi K2.6 / DeepSeek V4 / GLM 5.1) available behind a feature flag, not on the v1 critical path |
 | Database | Postgres on Aurora (start with provisioned, can shift to Serverless v2 later); `pgvector` for embeddings |
@@ -28,7 +28,12 @@ This plan establishes the monorepo, the agentic core (LangChain `deepagents`), t
 | OCR | Amazon Textract |
 | Transcription | Amazon Transcribe |
 | Auth | WorkOS AuthKit (hosted) |
-| Notifications | Email via Amazon SES; SMS deferred |
+| Transactional email | **Resend** (primary) for all user-facing email (interrupt notifications, deck-ready, share invitations). Amazon SES retained only as a deliverability fallback if Resend's deliverability ever regresses on a critical send. Rationale: solo-engineer leverage — Resend's DX, domain verification, and React Email templates save weeks of setup; SES bounce/complaint plumbing is a non-product engineering tax. |
+| Product analytics | **PostHog** (self-managed cloud) — captures the behavioral instrumentation required for the data flywheel (see "Data flywheel" section). Day-one instrumentation; backfilling is impossible. |
+| Error tracking | **Sentry** for frontend JS + Python uncaught exceptions. |
+| Billing | **Stripe** — deferred to Stage 2 but `organizations` schema accommodates `stripe_customer_id` and `stripe_subscription_id` columns from day one to avoid a painful retro-migration. |
+| Issue tracking & PM | **Linear** (external to repo; mentioned here so contributors know where work lives). |
+| Notifications (other) | SMS deferred indefinitely. |
 | IaC | Terraform |
 | SMS | Skip for v1 |
 
@@ -37,7 +42,11 @@ This plan establishes the monorepo, the agentic core (LangChain `deepagents`), t
 - **Domain `confitt.com`** — I can't check registry availability without web access. Flag for user to verify on a registrar. Variants to consider if unavailable: `confitt.ai`, `confitt.app`, `getconfitt.com`, `useconfitt.com`.
 - WorkOS org/project + API key provisioning (out-of-band).
 - AWS account + Route53 hosted zone setup (out-of-band).
-- LangGraph Platform self-hosted license/auth tokens.
+- **LangGraph Cloud Plus** API key + workspace provisioning (out-of-band). Self-hosted license tokens deferred to Stage 3.
+- **Resend** domain verification (DKIM/SPF/DMARC records on `confitt.<tld>`); reserve dedicated sending domain for transactional vs. marketing.
+- **PostHog** project + API key (cloud-hosted; EU region if any EU enterprise prospects).
+- **Stripe** account creation deferred until pricing model lands; webhook endpoint reserved at `/webhooks/stripe`.
+- **TOS / privacy policy clause** authorizing training on aggregated, anonymized usage patterns (not customer content). This is what makes the data-flywheel moat legal; ship before any user logs in.
 
 ---
 
@@ -48,26 +57,36 @@ This plan establishes the monorepo, the agentic core (LangChain `deepagents`), t
 │                        Browser (Next.js)                       │
 │   - WorkOS AuthKit (login, session cookie)                     │
 │   - Upload UI, conversation UI (streaming), deck preview       │
+│   - PostHog SDK (behavioral instrumentation, day one)          │
 └─────────────┬────────────────────────────────┬─────────────────┘
               │ HTTPS (CloudFront + ALB)        │ SSE / WebSocket
               ▼                                  ▼
 ┌──────────────────────────┐         ┌────────────────────────────┐
-│  FastAPI (ECS Fargate)   │         │  LangGraph Platform         │
-│  - Auth (WorkOS verify)  │◀───────▶│  (self-hosted in AWS)       │
-│  - REST: projects, files │         │   - confitt deep agent     │
-│  - Presigned S3 URLs     │         │   - sub-agents per stage   │
+│  FastAPI (ECS Fargate)   │         │  LangGraph Cloud Plus       │
+│  - Auth (WorkOS verify)  │◀───────▶│  (managed; Stage 1)         │
+│  - REST: projects, files │  HMAC   │   - confitt deep agent     │
+│  - Presigned S3 URLs     │ webhook │   - sub-agents per stage   │
 │  - Notification fanout   │         │   - interrupts (HITL)      │
+│  - Feedback events       │         │   - LangGraph Studio UI    │
 └──────┬───────────────────┘         └────────┬───────────────────┘
        │                                      │
        ▼                                      ▼
 ┌──────────────┐  ┌──────────┐  ┌────────────────────────────┐
 │ Aurora (PG)  │  │  S3      │  │  AWS managed services       │
 │ + pgvector   │  │ artifacts│  │  Textract, Transcribe,      │
-└──────────────┘  └──────────┘  │  Bedrock, SES               │
+└──────────────┘  └──────────┘  │  Bedrock                    │
                                  └────────────────────────────┘
+       │
+       ▼
+┌──────────────────────────────────────────────────────────────┐
+│  Third-party SaaS (buy, don't build)                          │
+│  Resend (email) · PostHog (analytics) · Sentry (errors)       │
+│  WorkOS (auth) · LangSmith (agent traces) · Grafana Cloud     │
+│  Modal (sandbox compute) · Stripe (billing, Stage 2)          │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-The FastAPI service is the **stateful frontdoor**: auth, persistence, file I/O, notification triggers. The agent runs on LangGraph Platform and is invoked via its SDK. Long-running runs use interrupts — when the agent needs user input, the run pauses; FastAPI receives a webhook and sends the user an email if they're not actively in-session.
+The FastAPI service is the **stateful frontdoor**: auth, persistence, file I/O, notification triggers, feedback-event capture. The agent runs on **LangGraph Cloud Plus** (Stage 1) and is invoked via its SDK; runs persist there (no self-managed Postgres + Redis for agent state). Long-running runs use interrupts — when the agent needs user input, the run pauses; LangGraph Cloud calls our `/webhooks/langgraph` (HMAC-signed) and FastAPI sends the user an email via **Resend** if they're not actively in-session. A self-hosted LangGraph Platform module remains in Terraform (`compute/langgraph_self_hosted/`) for the Stage 3 single-tenant-enterprise path; it is not deployed in Stage 1.
 
 ### Agent harness capabilities (deepagents v0.6+)
 
@@ -155,6 +174,39 @@ Nx is set up with `@nx/next`, `@nx/js`, and `@nx/python` plugins. Python apps us
 
 ---
 
+## Build-vs-buy posture
+
+Solo-engineer-with-AI-assistance leverage is ~1.5–2× on greenfield product code, but collapses on platform engineering (auth, billing, distributed-system ops, deployment plumbing). Year-1 stance: **buy anything an enterprise buyer will check off a list** (SSO, audit logs, MFA, billing, deliverability, error tracking, agent state persistence). Engineering time is spent on the **product wedge** — the things competitors don't have.
+
+| Concern | Decision | Vendor | Why we buy | Year-2+ revisit? |
+|---|---|---|---|---|
+| Auth + SSO | buy | WorkOS AuthKit | Enterprise SSO connectors take months to build right; WorkOS is free up to 1M MAU. | Never. |
+| Agent state + checkpointing | buy | **LangGraph Cloud Plus** | DeltaChannel, run persistence, Studio UI, interrupt plumbing — all prebuilt. Self-hosting LangGraph Platform is operating a distributed system: PG + Redis + worker pool + version migrations. ~5–10 ops hr/mo recovered. | Stage 3 only, when a single-tenant enterprise customer demands it. Self-hosted module stays in Terraform as a known-working path. |
+| Agent observability | buy | LangSmith | Run-level UX, prompt versioning, eval harness, replay. Tempo can't show a sub-agent dispatch tree. | At significant scale, consider Tempo + custom UI — see cost-reduction roadmap. |
+| Ops observability | buy | Grafana Cloud (Tempo/Mimir/Loki) | Free tier covers our volume; self-hosting LGTM is 1–2 weeks plus ongoing care. | Self-host inside VPC if data sovereignty requires (Stage 3 enterprise) — Terraform already supports this path. |
+| Error tracking | buy | Sentry | Almost never worth self-hosting; release tracking + source maps + grouping are excellent. | Never. |
+| Behavioral analytics | buy | PostHog (cloud) | **Day-one instrumentation is non-negotiable** — the data flywheel is our strongest long-term moat (see "Data flywheel" section); backfilling is impossible. | Self-host PostHog if EU-data-residency forces it. |
+| Transactional email | buy | Resend (primary) | Deliverability + React Email templates + DX. SES retained as fallback only. | Year-2 high-volume marketing email could move to SES for cost; transactional stays on Resend. |
+| Sandbox compute | buy | Modal | Per-second billing, gVisor isolation, GPU optional. Building our own Firecracker pool is a quarter of work for marginal savings. | Year-2+ at significant volume — see cost-reduction roadmap. |
+| Background jobs (if needed beyond LangGraph) | buy | Inngest or Trigger.dev | Skip building Celery/SQS plumbing. | Reconsider once we have a dedicated platform engineer. |
+| Billing | buy (Stage 2) | Stripe | Universal. Schema accommodates `stripe_customer_id` / `stripe_subscription_id` from day one. | Never. |
+| Issue tracking | buy | Linear | Standard. | Never. |
+| Domain registrar / DNS | buy | Route53 (or Cloudflare) | Standard. | Never. |
+| OCR | buy (Stage 1) | Amazon Textract | Pay-per-page, no infra. | Stage 2+ — Tesseract or commercial-OSS OCR for cost; see cost-reduction roadmap. |
+| Transcription | buy (Stage 1) | Amazon Transcribe | Pay-per-minute, no infra. | Stage 2+ — self-hosted Whisper on Modal is ~10× cheaper at scale; **biggest per-user cost line**, top of cost-reduction roadmap. |
+| LLM | buy | Bedrock + Anthropic + OpenAI (abstracted) | `LLMProvider` interface lets us swap per sub-agent. | Continually optimized via harness profiles and cheaper sub-agent models. |
+| Visual style library | **build** | — | Imported from `VoltAgent/awesome-design-md` at Phase 0; styles become the product's visible differentiator. | — |
+| Insight-first deck workflow | **build** | — | This is the wedge. Nothing to buy. | — |
+| Cross-project memory + conference corpus | **build** | — | This is the data moat. Nothing to buy. | — |
+| Resumable-agent + email-handoff UX | **build** | (on LangGraph Cloud) | This is the second wedge feature. LangGraph Cloud provides the persistence primitive; the UX is ours. | — |
+| Evidence-linking (claim → photo / transcript timestamp / article) | **build** | — | The trust-builder for enterprise. The "but NotebookLM is free" objection dies here. | — |
+
+**The hierarchy:** product wedge (insight-first decks, resumable-agent UX, evidence linking, data flywheel) is where engineering hours land. Everything else is a credit-card line item until it stops being one.
+
+A dedicated **`docs/cost-reduction-roadmap.md`** captures the year-2+ in-housing candidates with trigger conditions, savings estimates, and engineering-cost estimates — so future-us doesn't re-derive when to flip each switch.
+
+---
+
 ## Component plans
 
 ### 1. Frontend — `apps/web`
@@ -180,12 +232,15 @@ Nx is set up with `@nx/next`, `@nx/js`, and `@nx/python` plugins. Python apps us
   - `POST /projects` create conference project
   - `POST /projects/{id}/uploads/presign` issue S3 presigned PUT
   - `POST /projects/{id}/links` register reference URLs
-  - `POST /projects/{id}/runs` start an agent run (calls LangGraph Platform)
-  - `GET /projects/{id}/runs/{run_id}/events` SSE stream proxied from LangGraph
-  - `POST /projects/{id}/runs/{run_id}/resume` resume an interrupted run with user input
-  - `POST /webhooks/langgraph` interrupt + completion webhooks → notification fanout
+  - `POST /projects/{id}/runs` start an agent run (calls LangGraph Cloud via its SDK; receives a Cloud `run_id`/`thread_id`)
+  - `GET /projects/{id}/runs/{run_id}/events` SSE stream proxied from LangGraph Cloud — re-emits typed channels (`messages`, `tool_calls`, `subagent_events`, `custom`) and adds a `feedback_capture` channel that mirrors UI-side events for replay
+  - `POST /projects/{id}/runs/{run_id}/resume` resume an interrupted run with user input (proxied to LangGraph Cloud)
+  - `POST /webhooks/langgraph` interrupt + completion webhooks from LangGraph Cloud → notification fanout (HMAC-SHA256 verified, ts/nonce-replay-protected — see Security model)
+  - `POST /feedback_events` UI-side data-flywheel event capture (validated, written to `feedback_events`, forwarded to PostHog)
+  - `POST /webhooks/stripe` (Stage 2) Stripe subscription lifecycle
 - Auth: validate WorkOS session cookie on every request, attach `user_id`/`org_id` to request scope.
-- Notification service: small module that decides "email vs in-app" based on presence (last-seen heartbeat from the chat page) and sends via SES.
+- Notification service: small module that decides "email vs in-app" based on presence (last-seen heartbeat from the chat page) and sends via **Resend** (templates authored in React Email under `apps/api/src/confitt_api/email/templates/`). SES is wired as a fallback transport behind a feature flag — never the default.
+- Feedback-event capture: thin `POST /feedback_events` endpoint validates the event schema, writes to the `feedback_events` table inside the request transaction, and fans out a sanitized copy to PostHog's server SDK. This is the same write path the agent's `feedback_emit` host tool ultimately uses — UI events and agent events land in the same store.
 
 ### 3. Agent — `apps/agent`
 
@@ -208,7 +263,7 @@ The router (see `apps/agent/src/confitt_agent/tools/router.py`) prefers QuickJS 
 **v0.6 streaming + checkpointing:**
 
 - **Typed stream projections** simplify the `/runs/{run_id}/events` SSE endpoint: the frontend subscribes separately to `messages`, `tool_calls`, `subagent_events`, and `custom` channels, rather than parsing one merged stream. The Confitt UI uses `subagent_events` to render dispatch/progress/completion of each specialist as a distinct visual state.
-- **DeltaChannel** is configured as the checkpointer for LangGraph Platform — keeps run snapshots small as conversations grow (10–100× reduction reported by LangChain). Critical because each run accumulates session records, external notes, and theme candidates in state.
+- **DeltaChannel** is configured as the checkpointer for LangGraph Cloud — keeps run snapshots small as conversations grow (10–100× reduction reported by LangChain). Critical because each run accumulates session records, external notes, and theme candidates in state, and Cloud bills against checkpoint storage.
 
 #### Sub-agent dispatch (the `task*` tool family)
 
@@ -313,7 +368,7 @@ Sub-agents don't load every skill at startup — `SkillsMiddleware` makes them v
 
 #### Tools (host-side, exposed by FastAPI / Bedrock)
 
-`textract_extract`, `transcribe_audio`, `web_search` (allowlist + SSRF-hardened), `fetch_url` (allowlist + SSRF-hardened), `read_artifact`, `write_session_record`, `write_theme_candidate`, `write_insight`, `write_deck`, `attach_asset`, `request_user_input` (interrupt), **sub-agent dispatch family**: `task` / `task_async` / `task_status` / `task_await` / `task_cancel`, `memory_read`, `memory_write` (per-user long-term memory; namespaced — `preferences`, `templates`, `prior_projects`, `design_feedback`), `render_preview` (renders a single-slide HTML mock in the sandbox, returns a signed URL the chat UI can embed inline).
+`textract_extract`, `transcribe_audio`, `web_search` (allowlist + SSRF-hardened), `fetch_url` (allowlist + SSRF-hardened), `read_artifact`, `write_session_record`, `write_theme_candidate`, `write_insight`, `write_deck`, `attach_asset`, `request_user_input` (interrupt), **sub-agent dispatch family**: `task` / `task_async` / `task_status` / `task_await` / `task_cancel`, `memory_read`, `memory_write` (per-user long-term memory; namespaced — `preferences`, `templates`, `prior_projects`, `design_feedback`), `render_preview` (renders a single-slide HTML mock in the sandbox, returns a signed URL the chat UI can embed inline), **data-flywheel tools**: `feedback_emit(event_type, payload)` (writes to `feedback_events` + PostHog) and `conference_corpus_read(conference_id, year?)` (returns anonymized priors — commonly-accepted themes, recurring speakers, recap-blog graph — for the orchestrator and `external-search-agent` / `theme-discovery-agent` to anchor against).
 
 #### Sandbox `execute` tool
 
@@ -377,6 +432,44 @@ deepagents `interrupt_config` on `propose_themes`, `confirm_audience_profile`, `
 
 `apps/agent/llm/provider.py` defines `LLMProvider` with two impls: `BedrockClaudeProvider` and `AnthropicAPIProvider`. Selected per-request by env var `LLM_PROVIDER`. Both expose the same `chat(messages, tools, …)` shape. Sub-agents may pin a smaller/cheaper model for narrow tasks (e.g. `evidence-checker-agent` on Haiku, `insight-synthesizer-agent` on Opus).
 
+#### Data flywheel — proprietary signal capture (day-one instrumentation)
+
+The single most defensible long-term asset is the corpus of **user behavior on insight-first decks**. Every theme accept/reject, every slide edit, every share, every evidence-link click is training signal nobody else has. After ~10,000 decks we have an opinionated model of "what insights from conference X resonated with what audience type" — that compounds daily and is impossible to backfill. Instrument **before the first user signs in**, or this moat never exists.
+
+**What we capture** (all events carry `org_id`, `user_id`, `project_id`, `run_id`, `event_ts`, and a content-hash key for joining to evidence — never raw PII content):
+
+| Event | Trigger | Signal |
+|---|---|---|
+| `theme_proposed` | orchestrator emits theme-confirmation interrupt | candidate themes + their evidence refs + confidences |
+| `theme_accepted` / `theme_rejected` | user resolves interrupt | which themes the user picked vs. dropped; the orchestrator's confidence at the time |
+| `theme_edited` | user rewords a theme before accepting | original → edited claim (signal: how the model's framing diverges from how humans frame the same evidence) |
+| `slide_edited` | user manually edits a slide in the deck preview | slide_id, before/after text or layout, time-since-generation |
+| `design_proposal_chosen` / `_rejected` | user picks a visual style from the 2–3 previews | style_name, conference, audience profile |
+| `evidence_link_opened` | user clicks an evidence ref on a slide | slide_id → evidence_id, dwell time |
+| `deck_exported` | export job completes | format (.pptx, .html), final slide count |
+| `deck_shared` | user generates a share link or sends via email | audience (internal/external), expiry, password-protected? |
+| `deck_share_viewed` | a recipient opens a shared deck | view duration, slides viewed (Reveal.js progress events, hashed viewer id) |
+| `interrupt_resumed` | user comes back via Resend email deep-link | latency from interrupt → resume; signal for "how often do people walk away?" |
+| `audience_profile_set` / `_changed` | user creates or edits an audience profile | audience taxonomy data |
+| `feedback_thumb` | post-export rating prompt | binary signal per deck + free-text comment |
+
+**Where each signal lands:**
+
+1. **PostHog** (browser + server SDK) — primary product-analytics warehouse. Behavior funnels, retention, feature adoption. Identified by `user_id` (not email) once signed in.
+2. **`feedback_events` table** in Aurora — append-only, partitioned by month and `org_id`, row-level security on. The orchestrator's `feedback_emit` host tool writes here on every agent-observed event; the FastAPI layer writes here on every UI-observed event. Single source of truth for derived datasets and replay.
+3. **LangSmith dataset (`confitt-eval/<version>`)** — automated upload of `(input_state, output_decision, user_label)` tuples extracted from `feedback_events`. Every model/prompt change runs against this corpus; regressions fail the deploy. This is the **proprietary eval moat** referenced in IP Tier 1.
+4. **`conference_corpus` table** in Aurora — aggregated, anonymized rollups per `conference_id` (name + year): commonly-accepted themes (with co-occurrence weights), recurring speaker→topic mappings, recap-blog graph, theme evolution year-over-year. Built nightly from `feedback_events` + `external_notes` across all users **with the TOS clause authorizing aggregated training**. Fed back into the `external-search-agent` and `theme-discovery-agent` as priors — so by NeurIPS year 3, Confitt knows "this is a 'scaling' conference" before any user uploads anything.
+
+**Host-side tools** for the agent: `feedback_emit(event_type, payload)` (writes to `feedback_events` + PostHog server-side capture), `conference_corpus_read(conference_id)` (returns the priors; sub-agents like `theme-discovery-agent` and `external-search-agent` call this at the start of every run).
+
+**Privacy & legal:**
+- The TOS must include explicit consent to use **aggregated, anonymized** patterns for training; customer **content** (photos, transcripts, decks) is never used. Without this clause, the data flywheel is illegal — file this before launch.
+- PostHog events use hashed user/org ids; never raw email, never raw deck content.
+- The `conference_corpus` derivation pipeline strips per-user attribution and applies k-anonymity (k≥5) before promoting a theme into the corpus.
+- A user-level delete (GDPR/CCPA right-to-delete) purges their `feedback_events` rows, but **does not retroactively un-train** the `conference_corpus` rollups (the TOS clause must make this explicit; rollups are aggregate statistics, not personal data).
+
+**Cross-reference:** the IP-strategy posture lives in `docs/ip-strategy.md` (created Phase 0, not part of this plan). This section is the architectural footprint that makes Tier-1 items 1, 2, 3, and 8 in that doc actually capturable.
+
 ### 4. Data model (Aurora Postgres)
 
 Core tables (Alembic-managed):
@@ -392,17 +485,23 @@ Core tables (Alembic-managed):
 - `embeddings` (artifact_id, vector(1536)) — pgvector
 - `user_memories` (user_id, namespace, key, value_jsonb, embedding vector(1536), ttl, updated_at) — long-term memory; partitioned by `user_id` hash
 - `templates` (user_id, name, source=`builtin`|`uploaded`, spec_jsonb {palette, type_scale, masters, layouts, rules}, preview_s3_key) — reusable design templates
+- `feedback_events` (org_id, user_id, project_id, run_id, event_ts, event_type, payload_jsonb, content_hash) — append-only data-flywheel signal store; **partitioned by month** + hash-sub-partitioned by `org_id`; row-level security on. The single source of truth for derived eval datasets and the `conference_corpus` rollup pipeline.
+- `conference_corpus` (conference_id, year, theme_text, theme_embedding vector(1536), co_occurring_themes_jsonb, supporting_evidence_refs_jsonb, support_count, last_built_at) — aggregated, **k-anonymized (k≥5)** cross-user knowledge per conference. Read at run-start by `external-search-agent` and `theme-discovery-agent` as priors. Built nightly by an Aurora-side rollup job from `feedback_events` + `external_notes` artifacts under the TOS clause authorizing aggregated training.
+- `deck_shares` (deck_id, share_token, audience, expires_at, password_hash?, view_count, last_viewed_at) — public/external share links (Stage 5; schema laid down in Phase 0 so the foreign-key shape is stable).
+- `organizations` includes `stripe_customer_id` and `stripe_subscription_id` columns from day one (NULL until Stage 2) so we don't retro-migrate when billing lands.
 
 ### 5. Infra — `infra/terraform`
 
 Modules:
-- **network**: VPC, 2 AZs, public/private subnets, NAT, VPC endpoints (S3, Bedrock, SES, Textract, Transcribe).
-- **data**: Aurora Postgres cluster, S3 buckets (`uploads`, `artifacts`, `decks`), KMS keys, Secrets Manager entries (WorkOS, Anthropic, LangGraph).
-- **compute**: ECS Fargate service for FastAPI behind an internal ALB; LangGraph Platform self-hosted module (its Terraform-friendly Helm/ECS bundle).
-- **frontend**: CloudFront + S3 for static assets, Lambda@Edge or ECS for SSR (whichever the chosen Next.js hosting recipe recommends), ACM cert, Route53 record for `confitt.<tld>`.
-- **observability**: OTel Collector ECS task per service + regional aggregator; LangSmith API key (SSM), Grafana Cloud (or self-hosted Tempo/Mimir/Loki) ingest endpoint, Sentry DSN; CloudWatch log groups, alarms on 5xx + agent error rate; PagerDuty integration target. **No X-Ray** (superseded by OTel + Tempo).
+- **network**: VPC, 2 AZs, public/private subnets, NAT, VPC endpoints (S3, Bedrock, Textract, Transcribe). SES endpoint dropped from Stage-1 default (we send via Resend over public HTTPS); add it back if SES fallback is ever activated.
+- **data**: Aurora Postgres cluster, S3 buckets (`uploads`, `artifacts`, `decks`, `shared-decks` for public share links), KMS keys, Secrets Manager entries (WorkOS, Anthropic, LangGraph Cloud, Resend, PostHog, Sentry; Stripe added Stage 2).
+- **compute**: ECS Fargate service for FastAPI behind an internal ALB. **No LangGraph compute** in Stage 1 — the agent runs on LangGraph Cloud. The `compute/langgraph_self_hosted/` module (Helm/ECS bundle for the LangGraph Platform OSS) is present, tested in CI via `terraform validate`, and gated behind a `enable_langgraph_self_hosted = false` variable; flipping it to `true` is the Stage 3 enterprise pivot.
+- **external/langgraph_cloud_connector**: stores the LangGraph Cloud workspace URL + API key in SSM, configures the outbound webhook signing secret, and emits a Datadog/Grafana synthetic that pings LangGraph Cloud's health endpoint.
+- **external/resend**: provisions the Resend domain identity records (DKIM, SPF, DMARC) on Route53 for the transactional sending subdomain (e.g. `mail.confitt.<tld>`).
+- **frontend**: CloudFront + S3 for static assets, Lambda@Edge or ECS for SSR (whichever the chosen Next.js hosting recipe recommends), ACM cert, Route53 records for `confitt.<tld>` and `mail.confitt.<tld>`.
+- **observability**: OTel Collector ECS task per service + regional aggregator; LangSmith API key (SSM), Grafana Cloud (or self-hosted Tempo/Mimir/Loki, gated by `enable_grafana_self_hosted = false`) ingest endpoint, Sentry DSN, PostHog API key; CloudWatch log groups, alarms on 5xx + agent error rate; PagerDuty integration target. **No X-Ray** (superseded by OTel + Tempo).
 
-Environments: `dev` and `prod` workspaces. State in S3 + DynamoDB lock table (bootstrapped manually once).
+Environments: `dev` and `prod` workspaces. State in S3 + DynamoDB lock table (bootstrapped manually once). Stage-3 self-hosted-everything path uses a third workspace `prod-enterprise-<customer>` that flips the `enable_langgraph_self_hosted` and `enable_grafana_self_hosted` variables to `true` (see `docs/cost-reduction-roadmap.md`).
 
 ### 6. CI/CD — `.github/workflows`
 
@@ -754,33 +853,43 @@ The remaining must-fix-before-prod and nice-to-have items become explicit work i
 
 
 
-**Phase 0 — Scaffolding (this branch)**
+Phases 0–4 below all live inside **Stage 1** (year 1, single-tenant multi-customer SaaS on AWS + LangGraph Cloud). Stage 2 (Stripe + scale) and Stage 3 (single-tenant enterprise self-host) are roadmapped in `docs/cost-reduction-roadmap.md`.
+
+**Phase 0 — Scaffolding (this branch)** *[Stage 1]*
 1. Initialize Nx workspace, pnpm + uv, base configs.
 2. Stand up empty `apps/web`, `apps/api`, `apps/agent` with hello-world endpoints / pages.
-3. Terraform bootstrap (state backend) + `network` + `data` modules in `dev`.
-4. CI green.
+3. Terraform bootstrap (state backend) + `network` + `data` + `external/langgraph_cloud_connector` + `external/resend` modules in `dev`.
+4. Wire PostHog (browser + server SDK), Sentry, Resend, LangGraph Cloud connector — all reachable, even with no real traffic.
+5. Lay down the `feedback_events` and `conference_corpus` tables (empty) so the schema is fixed before any users exist.
+6. CI green.
 
-**Phase 1 — Auth + uploads**
+**Phase 1 — Auth + uploads + day-one instrumentation** *[Stage 1]*
 - WorkOS AuthKit on web, session validation in API.
 - Presigned S3 upload flow end-to-end.
 - Project CRUD + dashboard.
+- **TOS + privacy policy live** (with the aggregated-training clause) before the first non-internal user signs in.
+- `feedback_emit` host tool and `POST /feedback_events` endpoint live and writing — even if events are limited to `project_created`, `artifact_uploaded`, `dashboard_viewed`. The data-flywheel pipe must be open before the agent ships.
 
-**Phase 2 — Agent skeleton + ingest sub-agents**
-- `deepagents` orchestrator deployed to LangGraph Platform with the full `subagents=[...]` wiring (stubs from Phase 0 replaced by real implementations one at a time).
+**Phase 2 — Agent skeleton + ingest sub-agents** *[Stage 1]*
+- `deepagents` orchestrator deployed to LangGraph Cloud with the full `subagents=[...]` wiring (stubs from Phase 0 replaced by real implementations one at a time).
 - `ocr-agent` and `transcribe-agent` wired to Textract + Transcribe.
 - `session-summarizer-agent` produces real `SessionRecord` objects.
 - Streaming chat UI shows orchestrator thinking + sub-agent dispatch / completion events as distinct visual states.
+- `feedback_emit` instrumented from inside agent: `theme_proposed`, `theme_accepted`/`_rejected`/`_edited` events captured.
 
-**Phase 3 — Discovery + synthesis sub-agents + interrupts**
+**Phase 3 — Discovery + synthesis sub-agents + interrupts** *[Stage 1]*
 - `external-search-agent`, `influencer-finder-agent`, `theme-discovery-agent`, `evidence-checker-agent`, `insight-synthesizer-agent` implemented.
-- HITL interrupts surfaced in chat; SES email fallback when user is away.
-- `deck-composer-agent`, `asset-matcher-agent`, `deck-export-agent` ship deck export (markdown → pptx via `python-pptx`, sandboxed).
+- HITL interrupts surfaced in chat; Resend email fallback when user is away.
+- `deck-composer-agent`, `asset-matcher-agent`, `deck-export-agent` ship deck export (`.html` and `.pptx`, sandboxed).
+- `interrupt_resumed`, `slide_edited`, `design_proposal_chosen`, `deck_exported` events captured.
 
-**Phase 4 — Polish**
-- Evidence appendix view.
+**Phase 4 — Polish + corpus flywheel** *[Stage 1]*
+- Evidence appendix view; `evidence_link_opened` event captured.
 - Open-questions list output.
 - Notification preferences page.
 - `/settings/design` — browse, edit, delete saved templates and visual-style preferences.
+- Nightly `conference_corpus` rollup job goes live (with k≥5 anonymity gate); `theme-discovery-agent` and `external-search-agent` start reading priors from it.
+- First LangSmith eval dataset bootstrapped from `feedback_events`; deploy gate fails on regression against `confitt-eval/v0`.
 
 **Phase 5+ — Future capabilities (out of scope for v1; design must accommodate)**
 - **Google Drive ingest** — OAuth-scoped per-user connector that pulls user-selected files (photos, docs, decks) directly into the project's S3 prefix as artifacts, no manual upload.
@@ -804,6 +913,14 @@ Scaffolding:
 - `apps/agent/src/confitt_agent/subagents/<name>.py` — one per row in the sub-agent table (including `design.py` and `template_ingest.py`); each declares `execution_mode: Literal["sync","async","either"]` and a Pydantic input/output schema in `_base.py`. In Phase 0 each is a stub that takes its declared input shape, logs, and returns a fake structured result so the orchestrator dispatch path can be smoke-tested.
 - `apps/agent/src/confitt_agent/subagents/router.py` — host module that owns the `task` / `task_async` / `task_status` / `task_await` / `task_cancel` tool family: capability-gated dispatch, tenant attribution propagation, OTel `agent.subagent` span emission, async child-run spawning via LangGraph `thread_id`, cancellation fanout, progress-event relay onto the typed `subagent_events` SSE channel.
 - `apps/agent/src/confitt_agent/memory/store.py` — Postgres + pgvector-backed long-term memory client (`memory_read` / `memory_write`); namespace-scoped, user-scoped at the host
+- `apps/agent/src/confitt_agent/feedback/emitter.py` — `feedback_emit` host tool: validates event schema, writes to `feedback_events`, fans out to PostHog server SDK. Same write path as the API's `/feedback_events` endpoint (shared writer module).
+- `apps/agent/src/confitt_agent/corpus/conference_corpus.py` — `conference_corpus_read` host tool: reads anonymized priors for a `conference_id`; consumed by `theme-discovery-agent` and `external-search-agent` at run start.
+- `apps/api/src/confitt_api/email/resend_client.py` + `apps/api/src/confitt_api/email/templates/` — Resend SDK wrapper, React Email templates (interrupt-needed, deck-ready, share-invitation), SES fallback adapter behind `EMAIL_PROVIDER=ses` flag.
+- `apps/api/src/confitt_api/analytics/posthog.py` — PostHog server-side SDK wrapper; the `capture()` helper enforces hashed-id usage and strips raw content fields before send.
+- `apps/api/src/confitt_api/feedback/events.py` — `POST /feedback_events` endpoint + the shared `FeedbackWriter` used by both the API and the agent's `feedback_emit` host tool.
+- `apps/api/src/confitt_api/corpus/builder.py` + scheduled task — nightly Aurora-side rollup job that promotes `feedback_events` aggregates into `conference_corpus` with k-anonymity (k≥5) enforcement.
+- `apps/agent/src/confitt_agent/langgraph_cloud/client.py` — typed SDK wrapper around `langgraph-sdk` Cloud client (run create, stream, resume, cancel). Stage 1 backend.
+- `apps/web/src/lib/posthog.ts` — PostHog browser SDK initialization; identifies users by hashed id after WorkOS login.
 - `apps/agent/src/confitt_agent/otel/langgraph_callbacks.py` — LangGraph callback handler that emits `agent.{run,subagent,tool_call,llm_call,skill_load,interrupt,memory_op}` spans into the OTel exporter; tags every span with `org_id` / `user_id` / `project_id` / `run_id`
 - `packages/otel-agent-conventions/` — shared TS + Python package: semantic conventions, PII-redacting attribute helpers, tenant-attribution span processor (drops untagged spans in dev)
 - `infra/terraform/modules/observability/` — OTel Collector ECS task + IAM, LangSmith / Grafana / Sentry secret wiring in SSM, Grafana Cloud workspace (or self-hosted Tempo/Mimir/Loki stack), CloudWatch alarm rules at 50/80/100% Bedrock budget, PagerDuty integration target
@@ -826,11 +943,14 @@ Security-driven additions (from must-fix-before-Phase-0):
 - `apps/agent/src/confitt_agent/subagents/_base.py` — sub-agent base class with declared input/output Pydantic schemas, tool whitelist, and per-sub-agent LLM model pin
 - Alembic migration `0001_initial.sql` — schema + `ENABLE / FORCE ROW LEVEL SECURITY` on every tenant table including `user_memories` and `templates`, RLS policies (F9); `embeddings` and `user_memories` hash-partitioned by `org_id` / `user_id` respectively (F10); `quotas` and per-org counters on `agent_runs` (F17); RLS on `user_memories` keyed by **both** `org_id` and `user_id` so a compromised user session in one org cannot read another user's memories even within the same org
 - `infra/terraform/envs/dev/main.tf`, modules:
-  - `modules/network` — VPC, S3/Bedrock/SES/Textract/Transcribe VPC endpoints
-  - `modules/data` — Aurora, S3 buckets, KMS keys with `org_id`/`project_id` encryption context (F2), GuardDuty Malware Protection on uploads bucket (F18)
+  - `modules/network` — VPC, S3/Bedrock/Textract/Transcribe VPC endpoints (SES endpoint omitted in Stage 1; gated behind `enable_ses_fallback`)
+  - `modules/data` — Aurora, S3 buckets (including `shared-decks/` for Stage-5 public share links), KMS keys with `org_id`/`project_id` encryption context (F2), GuardDuty Malware Protection on uploads bucket (F18)
   - `modules/iam_agent_role` — STS-assumable role with the policy JSON in the recommendations section (F2)
   - `modules/compute/modal.tf` — two Modal `NetworkAccess` profiles and sandbox init script (F6)
-  - `modules/observability` — CloudWatch alarms at 50/80/100% Bedrock budget (F17)
+  - `modules/compute/langgraph_self_hosted/` — Helm/ECS bundle for the LangGraph Platform OSS, gated behind `enable_langgraph_self_hosted = false` (Stage 3 enterprise pivot)
+  - `modules/external/langgraph_cloud_connector` — SSM secrets, webhook signing key, synthetic health check (Stage 1 default)
+  - `modules/external/resend` — Route53 DKIM/SPF/DMARC records for `mail.confitt.<tld>` + Resend secret in SSM
+  - `modules/observability` — CloudWatch alarms at 50/80/100% Bedrock budget (F17), Sentry/PostHog/LangSmith API keys in SSM, Grafana Cloud workspace (or self-hosted LGTM gated behind `enable_grafana_self_hosted = false`)
 
 ---
 
@@ -850,6 +970,9 @@ Functional:
 5f. Export-format smoke: stub `deck-export-agent` writes both an `.html` (self-contained, all assets inlined) and a `.pptx` to the user's S3 prefix; opening the `.html` in a headless browser shows the expected slide count.
 5g. Template-ingest smoke: a fixture `.pptx` is uploaded with the "use as template" flag; `template-ingest-agent` runs and writes a `Template` row + `templates` memory entry for the user.
 5h. Observability smoke: a single chat-message → orchestrator → two parallel sub-agent dispatches → one tool call → one LLM call produces **one trace** in the local OTel Collector with the expected span tree (`agent.run` ← `agent.subagent` × 2 ← `agent.tool_call` ← `agent.llm_call`). Each span carries `org_id` / `user_id` / `project_id` / `run_id`; the LangSmith trace and the Tempo trace have the same `trace_id`. A test span tagged `pii=true` is stripped at the collector.
+5i. Data-flywheel smoke: both write paths land in the same row schema — the agent's `feedback_emit("theme_accepted", {...})` and the API's `POST /feedback_events` for the same `run_id` produce two rows in `feedback_events` and two corresponding events in PostHog (mocked SDK in test); the nightly `conference_corpus` rollup job promotes a synthetic theme into `conference_corpus` only when ≥5 distinct `org_id`s have accepted it (k-anonymity gate); the next run's `theme-discovery-agent` reads the corpus and includes the promoted theme as a prior.
+5j. Email smoke: a stub agent run emits an interrupt; the notification fanout sends via the Resend SDK (mocked); flipping `EMAIL_PROVIDER=ses` routes the same payload through the SES adapter without code changes.
+5k. LangGraph Cloud connector smoke: a Phase-0 test against a sandbox LangGraph Cloud workspace creates a run, streams two events, resumes after an interrupt, and verifies the inbound webhook is HMAC-rejected when the signature is wrong or the timestamp is older than 5 minutes.
 6. `cd infra/terraform/envs/dev && terraform init && terraform plan` — produces a plan with no errors against a sandbox AWS account.
 7. Run `nx affected -t test` from a clean checkout in CI; CI passes.
 
