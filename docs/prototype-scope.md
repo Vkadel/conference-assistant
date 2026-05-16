@@ -63,8 +63,8 @@ The author does **not** provide URLs or external context — the agent has to fi
 | Sub-agents in scope | `ocr-agent`, `transcribe-agent`, `session-summarizer-agent`, `external-search-agent`, `theme-discovery-agent`, `evidence-checker-agent`, `insight-synthesizer-agent`, `deck-composer-agent`, `deck-export-agent` (.html only) | The minimum chain to produce a deck. |
 | Sub-agents stubbed/skipped | `influencer-finder-agent` (search-filtered slice is good enough), `asset-matcher-agent` (no image inlining for v1 deck), `design-agent` (single hardcoded style), `template-ingest-agent` (no template upload), `deck-export-agent` for .pptx (`.html` only) | None of these affect insight quality. |
 | Search providers | **Real Tavily + Exa + Jina** with `.env` keys | Core to the validation. If search returns garbage, themes will be garbage. |
-| OCR | **Tesseract local** via `pytesseract` | Textract requires AWS; Tesseract is good enough to test whether agent reasoning works over slide text. Real OCR quality is a Phase-1 problem. |
-| Transcription | **`faster-whisper` local** (CPU OK for short clips; GPU optional) | Same logic. Skip Transcribe + AWS account. |
+| Slide-image understanding | **Claude vision** (Anthropic Messages API with image inputs) as primary; **Tesseract local** via `pytesseract` as a no-network fallback for unit tests. Both consume **JPEG/PNG**; HEIC photos are converted at ingest via `pillow-heif` (iPhone defaults to HEIC, so this is on the hot path, not optional). | Vision quality on stylized slide layouts is the wedge-or-no-wedge question. Tesseract on slide photos is notoriously poor (stylized fonts, low-contrast designs, text over images); if it's the only input path, we'll mistake an input-quality problem for a synthesis problem. We're already paying for Anthropic — use the capability we have. |
+| Transcription | **`whisper.cpp` with Core ML** on Apple Silicon (3–5× faster than `faster-whisper` CPU); **`faster-whisper` distil-large-v3** as the cross-platform fallback. Always dispatched as an **async sub-agent off the critical path** — the orchestrator must not block "first themes proposed" on it. | A 60-min talk transcribes in 8–20 min on CPU; that's incompatible with the 5–10 min wall-clock target if it sits on the critical path. Async dispatch keeps transcription parallel with OCR + external search; transcripts join in for the synthesis pass. Skip Transcribe + AWS account. |
 | Video handling | `ffmpeg` extracts audio for transcription + samples keyframes every 10s; OCR runs on keyframes only when perceptual hash changes significantly | Cheap; keeps OCR volume sane. |
 | Sandbox | **Local Python subprocess** (no Modal) | Prototype isn't multi-tenant; security model irrelevant on one laptop. |
 | Code execution | **Direct Python** for skill scripts (`cluster-claims`, etc.); no QuickJS layer | Prototype doesn't need the security/cost separation. |
@@ -76,7 +76,7 @@ The author does **not** provide URLs or external context — the agent has to fi
 | Email (interrupt fallback) | **Print to console** | The "we email you when the agent needs input" UX is real, but a log line proves the wiring; visual fidelity isn't being validated. |
 | Long-term memory | **Postgres + pgvector**, real `memory_read`/`memory_write` | Same code path as production. We want to start accumulating real preferences from session one. |
 | `feedback_events` + `decision_snapshots` + `quality_labels` | **Written** even though no automated consumer reads them yet | Cheap to leave on; gives us real data for the first eval set. |
-| `agent_run_transcripts` | **Written** to local Postgres | Same reasoning — we want real run history from the first run for replay/eval later. |
+| `agent_run_transcripts` | **Written** to local Postgres in a simplified prototype subset: `(transcript_id, run_id, ts, seq, kind, source, payload_jsonb, langsmith_trace_id)`. No table partitioning; no `parent_seq` / `prompt_template_version` / `harness_profile` / cost columns yet. | Same reasoning — we want real run history from the first run for replay/eval later. The full schema (see `docs/data-posture-and-eval.md`) lands when the eval-runner needs the slicing dimensions; building it now is plumbing-tax that doesn't move the wedge question. |
 | `outcome_signals` + nightly attribution job | **Skipped** for prototype | Author is the only "user"; lagged outcomes don't exist yet. |
 | `conference_corpus` rollups | **Skipped** for prototype | Needs k≥5 users; not meaningful for one author. |
 | **LLM-judge for theme-quality** | **Real** | Calibrated against the author's rubric scores; runs after every agent run alongside the manual scoring page. Closes the loop from "subjective vibe" to "measurable, comparable." |
@@ -112,16 +112,20 @@ Three processes. Two terminals. One browser tab. That's the entire prototype run
 7. **Score** (manual): a `/admin/score-themes/[run_id]` page presents each proposed theme (accepted or not) against the 5-dimension rubric; author scores each. Scores write to `quality_labels` with `source = 'expert:vir'`.
 8. **LLM-judge runs in the background** on the same themes; its per-dimension scores write to `quality_labels` with `source = 'llm_judge:v0'`. Side-by-side comparison view on the same page surfaces disagreements — these are the most valuable data points for refining the judge prompt.
 
-Expected wall-clock: ~5–10 min from "drop folder" to "themes proposed" (mostly bounded by OCR + transcription + external search). ~2–5 min from "themes accepted" to "deck ready." Manual scoring of 3–5 themes takes the author ~3 min.
+Expected wall-clock:
+- ~5–10 min from "drop folder" to **first themes proposed** (bounded by Claude-vision OCR + external search; transcription runs async in the background and joins for refinement, not for the first proposal).
+- ~5–15 min for **transcription to complete** in parallel, after which the orchestrator emits a refined-themes update if transcripts surface new signal.
+- ~2–5 min from "themes accepted" to "deck ready."
+- ~3 min for manual scoring of 3–5 themes.
 
 ## Success / failure criteria
 
 **Per-run success**: ≥ 2 of 3 proposed themes score mean ≥ 3.5 on the author's manual rubric. Author can articulate at least one of those themes as something they would actually put in the deck.
 
 **Validation-prototype success** (the 4–6-week deliverable as a whole, not any single run): three things land together —
-1. Per-run success on **at least two** distinct real conferences (i.e. the agent is not over-fit to one author + one event).
-2. **`golden-v0` dataset is real**: ≥ 20 hand-scored theme rows in `quality_labels` across the two conferences, with both passing and failing examples.
-3. **LLM-judge agreement**: an LLM-judge prompt that, against the 20 golden rows, achieves Cohen's κ ≥ 0.6 vs. the author's labels per dimension. This is what makes the eval loop self-sustaining beyond the prototype — we can score new themes without burning author hours every time.
+1. Per-run success on **the available conference, scored against at least two distinct audience profiles for the same corpus** (e.g. "engineering leads at a mid-stage AI startup" *and* "product managers at the same company"). This tests audience-tailoring generalization while only one conference corpus is available to the author. **Revisit-trigger:** as soon as a second conference becomes accessible, re-run with the calibrated LLM-judge to confirm the agent isn't over-fit to one event.
+2. **`golden-v0` dataset is real**: ≥ 20 hand-scored theme rows in `quality_labels` from the available conference across both audience profiles, with both passing and failing examples. Rebalanced toward two conferences when conference #2 becomes available.
+3. **LLM-judge agreement**: against the 20 golden rows (5 dimensions × 20 themes = 100 ratings), the LLM-judge achieves **Cohen's κ ≥ 0.5 overall, with no single dimension below κ ≥ 0.3**. **Statistical caveat**: at n=20, κ has 95% CI ≈ ±0.2 — treat 0.5 as a directional target during prototype, not a hard threshold. Commit to growing the dataset to ≥ 50 rows before trusting κ as deploy-gate-eligible. This is what makes the eval loop self-sustaining beyond the prototype — we can score new themes without burning author hours every time.
 
 If all three land, we have proof-of-concept for both the product (themes are insightful) and the eval moat (we can measure insight at scale).
 
@@ -150,14 +154,18 @@ If all three land, we have proof-of-concept for both the product (themes are ins
 
 These are deferred to later phases. They are not load-bearing on the insight-quality question.
 
+## Decisions resolved this round
+
+- **`metadata.yaml` schema** — validated via a Pydantic v2 model `ConferenceMetadata` in `apps/api/src/confitt_api/schemas/conference.py`. Required: `name: str`, `year: int`, `dates: tuple[date, date]`, `audience_profile: str`. Optional: `sessions_attended: list[SessionRef]`, `glossary: list[GlossaryEntry]`, `prior_decks: list[PriorDeckRef]`. Malformed metadata fails fast at ingest with a clear error — no silent fallbacks.
+- **Eval CLI in prototype** — **no separate CLI**. Manual scoring lives at `/admin/score-themes/[run_id]` in the Next.js app; the LLM-judge runs automatically after each agent run and writes its own `quality_labels` rows. A `confitt eval` CLI lands when the harness becomes CI-gated (post-prototype).
+- **Memory-write interrupts** — **dropped from the prototype**. The three confirmed interrupts (`propose_themes`, `confirm_audience_profile`, `flag_illegible_artifact`) are sufficient for theme validation. Memory writes in the prototype are silent and inspectable in the `user_memories` table; the interrupt-mediated UX lands when a second user exists.
+
 ## Open decisions before scaffolding
 
-1. **Video keyframe sampling rate**: every 10s default; OCR only when perceptual hash changes by > 8 bits. Acceptable?
-2. **External search budget per run**: hard cap of 15 Tavily + 8 Exa + 30 Jina-extraction calls per run for the prototype. Anything higher feels like a real bug, not a prompt fix.
+1. **Video keyframe sampling rate**: every 10s default; OCR only when perceptual hash changes by > 8 bits. Acceptable? (Also: which perceptual hash — `pHash@16x16`? `dHash`? The "8 bits" threshold means very different things across algorithms.)
+2. **External search budget per run**: hard cap of 15 Tavily + 8 Exa + 30 Jina-extraction calls per run for the prototype. Anything higher feels like a real bug, not a prompt fix. **Re-validate after conference #1** — 15 Tavily may be tight for a multi-track event.
 3. **Theme-discovery clustering**: scikit-learn HDBSCAN over embeddings as the first impl. Falls back to LLM-only clustering if HDBSCAN produces < 2 clusters. Acceptable?
 4. **Whisper model size**: `large-v3` (high quality, slow on CPU) vs. `distil-large-v3` (3× faster, slight quality drop). Default to `distil-large-v3` for prototype iteration speed; flip to `large-v3` when scoring the final pass.
-5. **Conference metadata.yaml fields**: minimum is `name`, `year`, `dates`, `audience_profile`. Optional: `sessions_attended[]`, `glossary[]`, `prior_decks[]`. Suggest minimum for now.
-6. **Where does the scoring UI live**: a tiny route in the Next.js app (`/admin/score-themes/[run_id]`) vs. a Python `confitt score` CLI. Suggest Next.js route — the user is already in the browser after the run.
 
 ## Next steps (post-spec-approval)
 
