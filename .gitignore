@@ -1,0 +1,125 @@
+# ─── Secrets ───────────────────────────────────────────────────────────────
+# `.env.example` is committed; everything else is local.
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+secrets/
+
+# ─── Python (uv workspace) ─────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+*.egg-info/
+*.egg
+wheels/
+.installed.cfg
+
+# Caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.hypothesis/
+.dmypy.json
+dmypy.json
+
+# Jupyter
+.ipynb_checkpoints/
+
+# ─── Node / pnpm / Next.js / Nx ────────────────────────────────────────────
+node_modules/
+.pnpm-store/
+.pnp.*
+.yarn/cache
+.yarn/install-state.gz
+
+# Build output
+.next/
+out/
+.turbo/
+.nx/
+.swc/
+*.tsbuildinfo
+next-env.d.ts
+
+# Test coverage
+coverage/
+.nyc_output/
+
+# ─── LangGraph / LangSmith ─────────────────────────────────────────────────
+# Local langgraph dev server writes here.
+.langgraph_api/
+.langgraph/
+langgraph.json.local
+
+# ─── Confitt prototype storage ─────────────────────────────────────────────
+# Local virtual filesystem (replaces the S3 VFS in prototype phase).
+vfs/
+# Author-supplied conference corpora — large, sensitive, never committed.
+prototype-corpus/
+# Locally exported decks.
+decks-out/
+# Tesseract / faster-whisper model caches.
+.whisper-cache/
+.tesseract-cache/
+
+# ─── Infra ─────────────────────────────────────────────────────────────────
+# Terraform state and lock files (prod state lives in S3 + DynamoDB).
+infra/**/.terraform/
+infra/**/terraform.tfstate
+infra/**/terraform.tfstate.backup
+infra/**/.terraform.lock.hcl
+*.tfvars
+!*.tfvars.example
+*.tfplan
+
+# ─── Docker ────────────────────────────────────────────────────────────────
+docker-compose.override.yml
+.docker/
+
+# ─── IDE / editors ─────────────────────────────────────────────────────────
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json.example
+*.swp
+*.swo
+*~
+.fleet/
+
+# ─── OS ────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ─── Logs / runtime ────────────────────────────────────────────────────────
+*.log
+logs/
+pids/
+*.pid
+*.seed
+*.pid.lock
+
+# ─── Claude Code local state ───────────────────────────────────────────────
+# Per-user local settings; the committed sibling `.claude/settings.json` is fine.
+.claude/settings.local.json

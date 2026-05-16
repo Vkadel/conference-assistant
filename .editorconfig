@@ -1,0 +1,57 @@
+# https://editorconfig.org — applies to editors that respect it (VS Code,
+# JetBrains, Zed, Vim w/ plugin, etc.). Project conventions in `AGENTS.md`.
+
+root = true
+
+# ─── Defaults ──────────────────────────────────────────────────────────────
+[*]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 2
+insert_final_newline = true
+trim_trailing_whitespace = true
+max_line_length = 100
+
+# ─── Python (PEP 8) ────────────────────────────────────────────────────────
+[*.{py,pyi}]
+indent_size = 4
+max_line_length = 100
+
+# ─── Makefiles need real tabs ──────────────────────────────────────────────
+[{Makefile,makefile,GNUmakefile,*.mk}]
+indent_style = tab
+indent_size = 4
+
+# ─── Markdown — preserve trailing-space line breaks ────────────────────────
+[*.md]
+trim_trailing_whitespace = false
+max_line_length = off
+
+# ─── YAML — 2 spaces, no trailing whitespace ───────────────────────────────
+[*.{yml,yaml}]
+indent_size = 2
+
+# ─── JSON / JSONC ──────────────────────────────────────────────────────────
+[*.{json,jsonc}]
+indent_size = 2
+
+# ─── TypeScript / JavaScript ───────────────────────────────────────────────
+[*.{ts,tsx,js,jsx,mjs,cjs}]
+indent_size = 2
+
+# ─── Terraform / HCL ───────────────────────────────────────────────────────
+[*.{tf,tfvars,hcl}]
+indent_size = 2
+
+# ─── Shell ─────────────────────────────────────────────────────────────────
+[*.{sh,bash,zsh}]
+indent_size = 2
+
+# ─── SQL ───────────────────────────────────────────────────────────────────
+[*.sql]
+indent_size = 2
+
+# ─── package.json / pnpm-workspace.yaml — npm convention is 2 spaces ───────
+[{package.json,pnpm-workspace.yaml,tsconfig*.json}]
+indent_size = 2
