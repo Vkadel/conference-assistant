@@ -1,0 +1,103 @@
+# Root uv workspace for the Confitt Python apps.
+#
+# This file declares the workspace and the shared dev dependency group.
+# Per-app dependencies live in apps/<name>/pyproject.toml. See AGENTS.md
+# § "How we build agents" for the conventions every package follows.
+
+[project]
+name = "confitt-monorepo"
+version = "0.0.0"
+description = "Confitt monorepo coordinator (Python workspace root)."
+requires-python = ">=3.13,<3.14"
+# This is the workspace root, not a publishable package. Empty deps.
+dependencies = []
+
+[tool.uv]
+package = false  # root is a coordinator, not a package
+
+[tool.uv.workspace]
+members = ["apps/api", "apps/agent"]
+
+[dependency-groups]
+lint = [
+    "ruff>=0.7.0",
+    "mypy>=1.13.0",
+]
+test = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "pytest-cov>=5.0.0",
+    "httpx>=0.27.0",  # for FastAPI TestClient
+]
+dev = [
+    {include-group = "lint"},
+    {include-group = "test"},
+    "confitt-api",
+    "confitt-agent",
+]
+
+[tool.uv.sources]
+confitt-api = {workspace = true}
+confitt-agent = {workspace = true}
+
+# ─── ruff ─────────────────────────────────────────────────────────────────
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+extend-exclude = [".venv", "node_modules", "**/alembic/versions"]
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W",     # pyflakes/pycodestyle
+    "I",                # isort
+    "B",                # bugbear
+    "UP",               # pyupgrade
+    "RUF",              # ruff-specific
+    "SIM",              # simplify
+    "TID",              # tidy imports
+    "PL",               # pylint subset
+    "ASYNC",            # async-correctness
+    "S",                # security (bandit-equivalent)
+    "ANN",              # annotations (we enforce typed sigs)
+    "D",                # pydocstyle (Google convention)
+]
+ignore = [
+    "D100", "D104",     # missing module / package docstring — too noisy for app code
+    "PLR0913",          # too many args — FastAPI handlers naturally have many
+    "S101",             # assert used — fine in tests
+]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S", "ANN", "D", "PLR2004"]
+"**/alembic/env.py" = ["ANN", "D"]
+"**/alembic/versions/**" = ["D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.format]
+docstring-code-format = true
+
+# ─── mypy ─────────────────────────────────────────────────────────────────
+[tool.mypy]
+python_version = "3.13"
+strict = true
+warn_unreachable = true
+warn_unused_ignores = true
+show_error_codes = true
+exclude = ["alembic/versions/", ".venv/", "node_modules/"]
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+
+# ─── pytest ───────────────────────────────────────────────────────────────
+[tool.pytest.ini_options]
+asyncio_mode = "auto"            # AGENTS.md: do NOT add @pytest.mark.asyncio
+testpaths = ["apps/api/tests", "apps/agent/tests"]
+python_files = ["test_*.py"]
+markers = [
+    "integration: requires a running Postgres (skipped in unit-only runs)",
+]
+addopts = "-ra --strict-markers"

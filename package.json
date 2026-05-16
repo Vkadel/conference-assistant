@@ -1,0 +1,33 @@
+{
+  "name": "confitt-monorepo",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Confitt monorepo coordinator (TypeScript workspace root).",
+  "engines": {
+    "node": ">=24",
+    "pnpm": ">=10"
+  },
+  "packageManager": "pnpm@11.1.2",
+  "scripts": {
+    "lint": "nx run-many -t lint",
+    "format": "prettier --write . --ignore-path .gitignore",
+    "format:check": "prettier --check . --ignore-path .gitignore",
+    "typecheck": "nx run-many -t typecheck",
+    "test": "nx run-many -t test",
+    "test:int": "nx run-many -t test:int",
+    "build": "nx run-many -t build",
+    "affected": "nx affected"
+  },
+  "devDependencies": {
+    "@nx/eslint": "^22.7.2",
+    "@nx/eslint-plugin": "^22.7.2",
+    "@nx/js": "^22.7.2",
+    "@nx/next": "^22.7.2",
+    "@nx/workspace": "^22.7.2",
+    "@types/node": "^24.0.0",
+    "eslint": "^9.13.0",
+    "nx": "^22.7.2",
+    "prettier": "^3.3.0",
+    "typescript": "^5.5.0"
+  }
+}

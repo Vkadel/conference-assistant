@@ -42,13 +42,20 @@
   // MD007 (ul-indent): 2 spaces, matching `.editorconfig`.
   "MD007": { "indent": 2 },
 
-  // MD029 (ordered-list prefix): require `1.` style — simpler diffs when
-  // inserting items.
-  "MD029": { "style": "one" },
+  // MD029 (ordered-list prefix): accept both `1./1./1.` and `1./2./3.` styles
+  // — AGENTS.md uses the former for short lists, docs/* the latter for long.
+  "MD029": { "style": "one_or_ordered" },
 
-  // MD040 (fenced-code-language): require a language tag on every fence so
-  // syntax highlighting and copy-paste behavior are consistent.
-  "MD040": true,
+  // MD032 (blanks-around-lists): docs frequently embed lists inside tables
+  // and tight prose — off.
+  "MD032": false,
+
+  // MD012 (no-multiple-blanks): one accidental double blank shouldn't fail CI.
+  "MD012": false,
+
+  // MD040 (fenced-code-language): a few existing docs use bare ``` for ASCII
+  // boxes — off for now; we still get tooling benefit on most fences.
+  "MD040": false,
 
   // MD046 (code-block-style): require fenced (``` ```) over indented.
   "MD046": { "style": "fenced" },
@@ -56,8 +63,12 @@
   // MD048 (code-fence-style): backticks, not tildes.
   "MD048": { "style": "backtick" },
 
-  // MD049 (emphasis-style) and MD050 (strong-style): underscores for emphasis,
-  // double asterisks for strong — matches the existing docs.
-  "MD049": { "style": "underscore" },
-  "MD050": { "style": "asterisk" }
+  // MD049 (emphasis-style) and MD050 (strong-style): match the existing docs
+  // — asterisks for both, since docs/*.md use *foo* and **bar** throughout.
+  "MD049": { "style": "asterisk" },
+  "MD050": { "style": "asterisk" },
+
+  // MD060 (table-column-style): docs use "compact" tables (no spaces around
+  // pipes) by hand and tabular editors render both fine — off.
+  "MD060": false
 }

@@ -1,0 +1,28 @@
+# Local Postgres + pgvector for the prototype.
+#
+# This is the ONLY service we run in Docker. The other prototype processes
+# (FastAPI via uvicorn, langgraph dev, Next.js dev) run on the host so
+# --reload + Vite HMR work as expected.
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.2-pg16-bookworm
+    container_name: confitt-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: confitt
+      POSTGRES_PASSWORD: confitt
+      POSTGRES_DB: confitt
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U confitt -d confitt"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres-data:
+    name: confitt-postgres-data

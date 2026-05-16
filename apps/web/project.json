@@ -1,0 +1,33 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "web",
+  "projectType": "application",
+  "sourceRoot": "apps/web/app",
+  "tags": ["lang:typescript", "type:app"],
+  "targets": {
+    "lint": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make lint", "cwd": "apps/web" }
+    },
+    "format": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make format", "cwd": "apps/web" }
+    },
+    "typecheck": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make typecheck", "cwd": "apps/web" }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make test", "cwd": "apps/web" }
+    },
+    "build": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make build", "cwd": "apps/web" }
+    },
+    "dev": {
+      "executor": "nx:run-commands",
+      "options": { "command": "pnpm exec next dev", "cwd": "apps/web" }
+    }
+  }
+}

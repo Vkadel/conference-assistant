@@ -23,7 +23,7 @@ When the prototype and the production plan disagree, the prototype wins for the 
 
 ## Stack at a glance
 
-- **Frontend** — Next.js 15 (App Router, TS), Tailwind, shadcn/ui, React Query, SSE-based chat.
+- **Frontend** — Next.js 16 (App Router, TS), Tailwind, shadcn/ui, React Query, SSE-based chat.
 - **API** — FastAPI (Python **3.13**), SQLAlchemy 2 async, Alembic, Pydantic v2.
 - **Agent** — LangChain `deepagents` v0.6+ on **`langgraph dev`** locally (LangGraph Cloud Plus in prod). Sub-agents + `SkillsMiddleware` + `CodeInterpreterMiddleware` (QuickJS) + Modal sandbox (prod only).
 - **LLM** — Anthropic direct in prototype; `LLMProvider` abstraction so Bedrock/OpenAI can slot in.
@@ -37,7 +37,7 @@ When the prototype and the production plan disagree, the prototype wins for the 
 ```
 conference-assistant/
 ├── apps/
-│   ├── web/                          Next.js 15 (App Router) + TS
+│   ├── web/                          Next.js 16 (App Router) + TS
 │   ├── api/                          FastAPI + SQLAlchemy + Alembic
 │   └── agent/                        deepagents orchestrator + sub-agents + skills
 │       ├── src/confitt_agent/
@@ -132,6 +132,7 @@ agent = create_deep_agent(
 Hook ladder: `before_model` → `wrap_model_call` → `after_model` → `before_tool` → `wrap_tool_call` → `after_tool`. Reach for the ladder before reaching for the prompt.
 
 Adopt by default:
+
 - `SummarizationMiddleware` — long conference threads will blow context otherwise.
 - `HumanInTheLoopMiddleware` — wired to `propose_themes`, `confirm_audience_profile`, `flag_illegible_artifact` (the three interrupts).
 - `ModelCallLimitMiddleware` — cost guardrail; per-run cap matches the search-budget cap in `docs/prototype-scope.md` (15 Tavily / 8 Exa / 30 Jina extractions).
@@ -148,8 +149,8 @@ Each specialist has its own context window, a **bounded tool whitelist**, an opt
 Three security invariants on sub-agents:
 
 1. `evidence-checker-agent` has **no write or network tools** — F11 capability-gating depends on this. If you find yourself adding one, write a different sub-agent.
-2. Sub-agents see the same VFS as the orchestrator but their write whitelist differs — enforce in `tools/router.py`, not in the prompt.
-3. Sub-agent dispatch maxes at depth 2 (`max_depth = 2` config). Depth-2 dispatches are always sync.
+1. Sub-agents see the same VFS as the orchestrator but their write whitelist differs — enforce in `tools/router.py`, not in the prompt.
+1. Sub-agent dispatch maxes at depth 2 (`max_depth = 2` config). Depth-2 dispatches are always sync.
 
 ### 4. Skills are `SKILL.md` directories with frontmatter
 
@@ -168,6 +169,7 @@ allowed-tools: execute
 ```
 
 Rules:
+
 - `description` must be **under 1024 chars** and written like a search query — the agent matches on description alone.
 - A SKILL.md file is **under 10 MB**.
 - One skill per workflow; don't merge.
@@ -206,6 +208,7 @@ async for part in agent.astream(input, config=cfg,
 ```
 
 Sub-agent nodes emit human-readable progress through `get_stream_writer()`:
+
 ```python
 from langgraph.config import get_stream_writer
 writer = get_stream_writer()
@@ -221,6 +224,7 @@ Cold start matters for serverless deploys and `--reload` cycles. Keep `langchain
 ### 10. LangSmith tracing on in every environment
 
 Set in every `.env`:
+
 ```
 LANGSMITH_TRACING=true
 LANGSMITH_API_KEY=...
@@ -263,6 +267,7 @@ The prototype skips multi-tenant enforcement (single user, single laptop) but **
 ## Code style
 
 Python:
+
 - **Type hints + return types on everything.** Types in signatures, not docstrings.
 - **Google-style docstrings.** Single backticks for inline code; American English.
 - Use `msg = "..."; raise ValueError(msg)` over inline error strings (ruff rule).
@@ -270,6 +275,7 @@ Python:
 - Lint suppression: prefer inline `# noqa: <rule>  # reason` over `[tool.ruff.lint.per-file-ignores]`.
 
 TypeScript:
+
 - **ESM only.** `.js` extensions in relative imports (`import { x } from "./x.js"`). Named exports, no default exports.
 - **No raw `process.env`** outside test files — funnel through a typed config module.
 - File naming: `snake_case.ts` for libraries, Next.js conventions for `apps/web/app/**`.
@@ -277,6 +283,7 @@ TypeScript:
 - Typed errors: `throw new Error("...", { cause: { confitt_error_code: "MODEL_AUTHENTICATION" } });`
 
 Both:
+
 - **Preserve public function signatures.** Add new params as keyword-only with defaults: `*, new_param: str = "default"`. Mark experimental features in docstrings.
 - **Default to no comments.** Add one only when the WHY is non-obvious (hidden constraint, subtle invariant, workaround). Don't restate WHAT the code does.
 
@@ -291,6 +298,7 @@ tests/
 ```
 
 Conventions:
+
 - Do **not** add `@pytest.mark.asyncio` to async tests — auto-discovery is configured at the workspace level.
 - Tests mirror source structure (`apps/agent/src/confitt_agent/subagents/ocr.py` → `apps/agent/tests/unit_tests/subagents/test_ocr.py`).
 - A new sub-agent or skill ships with at least one unit test; a new tool ships with at least one integration test that hits the real provider in a recorded fixture.
@@ -312,6 +320,7 @@ refactor(web): collapse interrupt-card variants
 Scopes: `agent`, `api`, `web`, `infra`, `skills`, `evals`, `docs`, `db`. Lowercase after the colon unless proper noun; backtick named entities.
 
 PR body:
+
 - Start with `Closes #N` if it resolves an issue.
 - The body is the summary — no `# Summary` header.
 - Don't cite line numbers or full paths; reference symbols by name.
@@ -350,10 +359,10 @@ A few hints that consistently save tokens and dead-ends:
 If a task forces a decision in one of these, **ask before implementing**:
 
 1. Adding a new LLM provider or model family.
-2. Changing the sub-agent dispatch protocol (sync vs async, depth).
-3. Anything that touches the security invariants (untrusted-content tagging, capability gating, interrupt enforcement).
-4. Changing the eval rubric or the golden-v0 dataset construction.
-5. Adding a new top-level package or app to the monorepo.
-6. Changing the Postgres schema in a way that touches `feedback_events`, `agent_run_transcripts`, `decision_snapshots`, `quality_labels`, or `conference_corpus` — these tables compound across time and migrations are expensive.
+1. Changing the sub-agent dispatch protocol (sync vs async, depth).
+1. Anything that touches the security invariants (untrusted-content tagging, capability gating, interrupt enforcement).
+1. Changing the eval rubric or the golden-v0 dataset construction.
+1. Adding a new top-level package or app to the monorepo.
+1. Changing the Postgres schema in a way that touches `feedback_events`, `agent_run_transcripts`, `decision_snapshots`, `quality_labels`, or `conference_corpus` — these tables compound across time and migrations are expensive.
 
 Everything else: read the relevant `docs/*.md` section, make the call, note the rationale in the PR body.
