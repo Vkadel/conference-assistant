@@ -15,12 +15,14 @@ ifneq (,$(findstring xterm,$(TERM)))
   DIM   := \033[2m
   CYAN  := \033[36m
   GREEN := \033[32m
+  RED   := \033[31m
   RESET := \033[0m
 else
   BOLD  :=
   DIM   :=
   CYAN  :=
   GREEN :=
+  RED   :=
   RESET :=
 endif
 
@@ -46,6 +48,22 @@ format-md: ## Format all markdown with prettier (in-place).
 .PHONY: scan-secrets
 scan-secrets: ## Scan repo for committed secrets.
 	npx --yes gitleaks detect --source . --redact --no-banner
+
+## Pre-commit hooks
+.PHONY: hooks hooks-run hooks-update
+hooks: ## Install the git pre-commit hook (run once per clone).
+	@command -v pre-commit >/dev/null 2>&1 || { \
+	  printf "$(RED)pre-commit not installed.$(RESET) Install: brew install pre-commit  (or: uv tool install pre-commit)\n"; \
+	  exit 1; \
+	}
+	pre-commit install
+	@printf "$(GREEN)✓ pre-commit hook installed.$(RESET)\n"
+
+hooks-run: ## Run all pre-commit hooks against every file in the repo.
+	pre-commit run --all-files
+
+hooks-update: ## Bump pinned hook revs in .pre-commit-config.yaml.
+	pre-commit autoupdate
 
 ## Composite
 .PHONY: check

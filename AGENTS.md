@@ -69,7 +69,15 @@ pnpm --filter web dev            # Next.js on :3000
 uv run uvicorn confitt_api.main:app --reload   # FastAPI on :8000
 ```
 
-`.env` per app (`apps/api/.env`, `apps/agent/.env`, `apps/web/.env.local`) — copy from `.env.example`, fill in **Anthropic + Tavily + Exa + Jina + LangSmith** keys. Never commit `.env`. `gitleaks` runs as a pre-commit hook.
+`.env` per app (`apps/api/.env`, `apps/agent/.env`, `apps/web/.env.local`) — copy from `.env.example`, fill in **Anthropic + Tavily + Exa + Jina + LangSmith** keys. Never commit `.env`.
+
+Install the git pre-commit hooks once per clone — `gitleaks`, `markdownlint`, end-of-file/whitespace fixers, smart-quote stripping, and the per-app `format`/`lint` dispatcher all run from here:
+
+```bash
+brew install pre-commit         # or: uv tool install pre-commit
+make hooks                      # installs .git/hooks/pre-commit
+make hooks-run                  # one-shot run against every file
+```
 
 ## Canonical commands
 

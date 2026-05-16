@@ -1,0 +1,96 @@
+# Confitt pre-commit hooks.
+#
+# Install once per clone:           pre-commit install
+# Run against the whole repo:       make hooks-run    (or `pre-commit run --all-files`)
+# Update pinned revs periodically:  pre-commit autoupdate
+#
+# Hook categories:
+#   1. Cross-stack hygiene  — always on; works against today's repo state.
+#   2. Secrets              — mandatory per docs/plan.md § Secrets management.
+#   3. Docs                 — markdown linting via the existing .markdownlint.jsonc.
+#   4. Per-app format+lint  — STUBBED; uncomment each as `apps/<name>/` lands and
+#                              its Makefile grows `format` + `lint` targets.
+
+repos:
+
+  # ─── 1. Cross-stack hygiene ──────────────────────────────────────────────
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: no-commit-to-branch     # always commit via a feature branch + PR
+        args: ["--branch", "main"]
+      - id: check-yaml              # docker-compose, github workflows, alembic
+        args: ["--unsafe"]          # allow custom tags (we'll need them for SKILLs)
+      - id: check-toml              # pyproject.toml, uv configs
+      - id: check-json              # .mcp.json, tsconfig*.json (after strip-jsonc)
+        exclude: ^(\.markdownlint\.jsonc|.*\.jsonc)$
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        exclude: ^docs/.*\.md$      # markdown line-breaks rely on trailing spaces
+      - id: check-merge-conflict
+      - id: check-case-conflict     # macOS is case-insensitive; protects Linux CI
+      - id: check-added-large-files
+        args: ["--maxkb=2048"]      # blocks accidental conference photo/video adds
+      - id: check-executables-have-shebangs
+      - id: check-shebang-scripts-are-executable
+      - id: detect-private-key      # belt + braces with gitleaks below
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+
+  # ─── Text normalization (prose hygiene for docs/) ────────────────────────
+  - repo: https://github.com/sirosen/texthooks
+    rev: 0.6.8
+    hooks:
+      - id: fix-smartquotes         # Notion / Google Docs paste injects these
+      - id: fix-spaces              # non-breaking spaces break greps
+      - id: fix-ligatures
+
+  # ─── 2. Secrets (mandatory; see docs/plan.md § Secrets management) ───────
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks
+
+  # ─── 3. Docs ─────────────────────────────────────────────────────────────
+  - repo: https://github.com/DavidAnson/markdownlint-cli2
+    rev: v0.14.0
+    hooks:
+      - id: markdownlint-cli2
+        # Honors .markdownlint.jsonc at repo root.
+        exclude: ^(node_modules|\.venv|prototype-corpus|\.next)/
+
+  # ─── 4. Per-app format + lint ─ STUBS ────────────────────────────────────
+  # Mirrors the LangChain monorepo pattern: each app's own Makefile owns
+  # `format` and `lint` targets, and pre-commit dispatches based on file path.
+  # Uncomment each block once the corresponding app exists and its Makefile
+  # exposes `format` and `lint` targets.
+  #
+  # - repo: local
+  #   hooks:
+  #     - id: agent-format-lint
+  #       name: format and lint apps/agent
+  #       language: system
+  #       entry: make -C apps/agent format lint
+  #       files: ^apps/agent/
+  #       pass_filenames: false
+  #
+  #     - id: api-format-lint
+  #       name: format and lint apps/api
+  #       language: system
+  #       entry: make -C apps/api format lint
+  #       files: ^apps/api/
+  #       pass_filenames: false
+  #
+  #     - id: web-format-lint
+  #       name: format and lint apps/web
+  #       language: system
+  #       entry: make -C apps/web format lint
+  #       files: ^apps/web/
+  #       pass_filenames: false
+  #
+  #     - id: actionlint
+  #       name: lint github actions workflows
+  #       language: system
+  #       entry: actionlint
+  #       files: ^\.github/workflows/.*\.ya?ml$
+  #       pass_filenames: true
