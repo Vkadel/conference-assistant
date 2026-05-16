@@ -22,6 +22,7 @@ This plan establishes the monorepo, the agentic core (LangChain `deepagents`), t
 | Sandbox topology | Agent runs on LangGraph Cloud; sandbox invoked as a **remote tool** (recommended pattern — credentials stay outside the sandbox). LangGraph Cloud's outbound webhook signs every callback into our FastAPI with HMAC-SHA256 (see Security model). |
 | LLM | Provider-abstracted: Bedrock + direct Anthropic API + OpenAI behind one `LLMProvider` interface |
 | Harness profiles | v0.6 per-model tuning; default profile is Claude (Bedrock or Anthropic). **OpenAI** profile available for sub-agents where GPT does the job cheaper or with better tool-calling latency (e.g. `evidence-checker-agent`, schema-tight `session-summarizer-agent`). Open-weight profiles (Kimi K2.6 / DeepSeek V4 / GLM 5.1) available behind a feature flag, not on the v1 critical path |
+| Search providers | **Tavily** (default, lateral keyword/topical search), **Exa** (adjacent / semantic similarity — sub-agent-pinned for `theme-discovery-agent` and `external-search-agent`), **Jina Reader** (URL → clean markdown extraction behind `fetch_url`). Brave Search registered as a flag-flippable fallback and year-2 cost-optimization candidate. Specialized free sources (Reddit, OpenAlex/Semantic Scholar, arXiv, YouTube Data API) wired in per-sub-agent as use cases land. All access goes through a `SearchProvider` abstraction with a 24h query cache and per-org daily quota. |
 | Database | Postgres on Aurora (start with provisioned, can shift to Serverless v2 later); `pgvector` for embeddings |
 | Object storage | S3 (uploads, generated decks, intermediate artifacts) keyed **`{user_id}/{project_id}/`** so the agent can recall a user's previous projects, preferences, and saved templates across runs; per-project KMS-encrypted prefixes within the user's namespace |
 | Long-term memory | **Per-user memory store** (Postgres + pgvector) surfaced to the agent via `memory_read` / `memory_write` host tools. Stores user preferences (design style, default audience, common acronyms), reusable templates, prior-project summaries (compressed), and explicit user-stated preferences captured during chat. Memories are scoped to `user_id` and namespaced (`preferences`, `templates`, `prior_projects`). |
@@ -45,6 +46,7 @@ This plan establishes the monorepo, the agentic core (LangChain `deepagents`), t
 - **LangGraph Cloud Plus** API key + workspace provisioning (out-of-band). Self-hosted license tokens deferred to Stage 3.
 - **Resend** domain verification (DKIM/SPF/DMARC records on `confitt.<tld>`); reserve dedicated sending domain for transactional vs. marketing.
 - **PostHog** project + API key (cloud-hosted; EU region if any EU enterprise prospects).
+- **Tavily** + **Exa** + **Jina** API keys (Stage 1); **Brave Search** API key reserved for the fallback flag (used in failure-injection tests Phase 0, real fallback role from Stage 2). Reddit / OpenAlex / arXiv keys (or none, if free-tier) provisioned per-sub-agent when those sub-agents go live.
 - **Stripe** account creation deferred until pricing model lands; webhook endpoint reserved at `/webhooks/stripe`.
 - **TOS / privacy policy clause** authorizing training on aggregated, anonymized usage patterns (not customer content). This is what makes the data-flywheel moat legal; ship before any user logs in.
 
@@ -195,6 +197,10 @@ Solo-engineer-with-AI-assistance leverage is ~1.5–2× on greenfield product co
 | OCR | buy (Stage 1) | Amazon Textract | Pay-per-page, no infra. | Stage 2+ — Tesseract or commercial-OSS OCR for cost; see cost-reduction roadmap. |
 | Transcription | buy (Stage 1) | Amazon Transcribe | Pay-per-minute, no infra. | Stage 2+ — self-hosted Whisper on Modal is ~10× cheaper at scale; **biggest per-user cost line**, top of cost-reduction roadmap. |
 | LLM | buy | Bedrock + Anthropic + OpenAI (abstracted) | `LLMProvider` interface lets us swap per sub-agent. | Continually optimized via harness profiles and cheaper sub-agent models. |
+| Search (lateral) | buy | Tavily (primary), Brave (fallback) | Agent-optimized DX; building a search index over the web is not a startup's job. | Year-2 — swap Brave to primary if pricing/quality math flips (cost-reduction roadmap #10). |
+| Search (adjacent / semantic) | buy | Exa | Neural similarity search — no good DIY path. | Keep. |
+| URL → clean text | buy + build | Jina Reader (default), Trafilatura (local fallback) | Jina handles JS-heavy sites cheaply; Trafilatura is free for static HTML and provides a no-network test path. | Keep. |
+| Specialized search (academic / community / video) | buy (free tiers) | OpenAlex, arXiv, Reddit, YouTube Data API | All free or near-free; structured data beats scraping. | Keep. |
 | Visual style library | **build** | — | Imported from `VoltAgent/awesome-design-md` at Phase 0; styles become the product's visible differentiator. | — |
 | Insight-first deck workflow | **build** | — | This is the wedge. Nothing to buy. | — |
 | Cross-project memory + conference corpus | **build** | — | This is the data moat. Nothing to buy. | — |
@@ -327,9 +333,9 @@ Each sub-agent has: its own system prompt, a constrained tool whitelist, optiona
 | `ocr-agent` | async | New photo artifacts present | `textract_extract`, VFS r/w, skill `ocr-cleanup` | `{photo_id: {raw_text, confidence, slide_title?, bullets[]}}` |
 | `transcribe-agent` | async | New audio artifacts present | `transcribe_audio`, VFS r/w, skill `audio-segmentation` | `{audio_id: {segments: [{t_start, t_end, speaker?, text}]}}` |
 | `session-summarizer-agent` | sync | Per session, after OCR + transcription | VFS read, `write_session_record`, skill `session-summary` | `SessionRecord` |
-| `external-search-agent` | async | Conference name + dates known | `web_search`, `fetch_url` (allowlist + SSRF-hardened), VFS write | `[{url, source_type, extract, themes_seen[]}]` |
-| `influencer-finder-agent` | async | After conference identified | `web_search`, `fetch_url`, social-platform allowlist | `[{handle, platform, posts: [{url, text, engagement}]}]` |
-| `theme-discovery-agent` | sync | After session records + external notes exist | VFS read, `execute` (skill `cluster-claims`) | `[ThemeCandidate]` |
+| `external-search-agent` | async | Conference name + dates known | `web_search` (Tavily lateral; Exa adjacent second-pass), `search_specialized` (OpenAlex/arXiv for academic confs), `fetch_url` (Jina extraction), VFS write, `conference_corpus_read` | `[{url, source_type, extract, themes_seen[], provider}]` |
+| `influencer-finder-agent` | async | After conference identified | `web_search` (Tavily, filtered to social-domain allowlist), `search_specialized` (Reddit), `fetch_url` | `[{handle, platform, posts: [{url, text, engagement}]}]` |
+| `theme-discovery-agent` | sync | After session records + external notes exist | VFS read, `execute` (skill `cluster-claims`), `web_search` (Exa for cross-conference adjacency), `conference_corpus_read` (priors first) | `[ThemeCandidate]` |
 | `evidence-checker-agent` | sync | Before insight is finalized | VFS **read-only**, no write/network, `memory_read` (`preferences`, `prior_projects`) | `{insight_id: {grounded, gaps[], contradictions[]}}` |
 | `insight-synthesizer-agent` | sync | After themes confirmed by user | VFS read, `write_insight`, skill `audience-tailoring` | `[Insight]` |
 | `deck-composer-agent` | sync | After insights finalized | VFS read, `write_deck`, skill `slide-grammar` | `DeckOutline` |
@@ -368,7 +374,7 @@ Sub-agents don't load every skill at startup — `SkillsMiddleware` makes them v
 
 #### Tools (host-side, exposed by FastAPI / Bedrock)
 
-`textract_extract`, `transcribe_audio`, `web_search` (allowlist + SSRF-hardened), `fetch_url` (allowlist + SSRF-hardened), `read_artifact`, `write_session_record`, `write_theme_candidate`, `write_insight`, `write_deck`, `attach_asset`, `request_user_input` (interrupt), **sub-agent dispatch family**: `task` / `task_async` / `task_status` / `task_await` / `task_cancel`, `memory_read`, `memory_write` (per-user long-term memory; namespaced — `preferences`, `templates`, `prior_projects`, `design_feedback`), `render_preview` (renders a single-slide HTML mock in the sandbox, returns a signed URL the chat UI can embed inline), **data-flywheel tools**: `feedback_emit(event_type, payload)` (writes to `feedback_events` + PostHog) and `conference_corpus_read(conference_id, year?)` (returns anonymized priors — commonly-accepted themes, recurring speakers, recap-blog graph — for the orchestrator and `external-search-agent` / `theme-discovery-agent` to anchor against).
+`textract_extract`, `transcribe_audio`, **search tools** (all backed by the `SearchProvider` abstraction — see "Search providers" subsection): `web_search(query, mode='lateral'|'adjacent', limit?, provider_hint?)` (provider chosen per sub-agent: Tavily for lateral, Exa for adjacent; allowlist + SSRF-hardened; 24h query cache), `fetch_url(url, extract='auto'|'jina'|'trafilatura'|'raw')` (pinned-DNS + IP-allowlist `safe_fetch` followed by configurable text extraction — Jina Reader by default, Trafilatura local fallback), `search_specialized(source, query)` (per-source: `reddit` / `openalex` / `arxiv` / `youtube`, wired in as needed), `read_artifact`, `write_session_record`, `write_theme_candidate`, `write_insight`, `write_deck`, `attach_asset`, `request_user_input` (interrupt), **sub-agent dispatch family**: `task` / `task_async` / `task_status` / `task_await` / `task_cancel`, `memory_read`, `memory_write` (per-user long-term memory; namespaced — `preferences`, `templates`, `prior_projects`, `design_feedback`), `render_preview` (renders a single-slide HTML mock in the sandbox, returns a signed URL the chat UI can embed inline), **data-flywheel tools**: `feedback_emit(event_type, payload)` (writes to `feedback_events` + PostHog) and `conference_corpus_read(conference_id, year?)` (returns anonymized priors — commonly-accepted themes, recurring speakers, recap-blog graph — for the orchestrator and `external-search-agent` / `theme-discovery-agent` to anchor against).
 
 #### Sandbox `execute` tool
 
@@ -431,6 +437,62 @@ deepagents `interrupt_config` on `propose_themes`, `confirm_audience_profile`, `
 #### LLM provider abstraction
 
 `apps/agent/llm/provider.py` defines `LLMProvider` with two impls: `BedrockClaudeProvider` and `AnthropicAPIProvider`. Selected per-request by env var `LLM_PROVIDER`. Both expose the same `chat(messages, tools, …)` shape. Sub-agents may pin a smaller/cheaper model for narrow tasks (e.g. `evidence-checker-agent` on Haiku, `insight-synthesizer-agent` on Opus).
+
+#### Search providers (`SearchProvider` abstraction)
+
+External search is a first-class capability, not a single tool — Confitt does at least three distinct kinds of "look outside the project":
+
+| Mode | Used by | Example query | Engine type |
+|---|---|---|---|
+| **Lateral** | `external-search-agent`, `influencer-finder-agent` | "find blog recaps of NeurIPS 2026 keynote on scaling" | AI-optimized keyword/topical |
+| **Adjacent** | `theme-discovery-agent`, `external-search-agent` (cross-conference lookups) | "find conferences whose themes resemble KubeCon 2026" | Neural / semantic similarity |
+| **Specialized** | `external-search-agent` (academic), `influencer-finder-agent` (social), future agents | "papers from this NeurIPS workshop"; "Reddit threads on talk X" | Source-specific structured APIs |
+
+`apps/agent/src/confitt_agent/search/provider.py` defines `SearchProvider` (parallel in shape to `LLMProvider`) with these impls:
+
+| Impl | Mode | Role |
+|---|---|---|
+| `TavilyProvider` | lateral | **Default** for `web_search`. Agent-optimized; returns content + summary + images; LangChain-native. |
+| `ExaProvider` | adjacent | Sub-agent-pinned for `theme-discovery-agent` and `external-search-agent` when the query is "find more like this." Neural similarity, not keyword. |
+| `BraveProvider` | lateral | **Fallback** — flag-flippable (`SEARCH_FALLBACK=brave`), used in failure-injection tests from Phase 0 and as the real fallback path from Stage 2 if Tavily has an outage. Year-2 cost-optimization candidate (see `docs/cost-reduction-roadmap.md`). |
+| `RedditProvider` | specialized | Wired in when `influencer-finder-agent` needs community signal. Official Reddit API, free tier OK. |
+| `OpenAlexProvider`, `ArxivProvider` | specialized | Wired in for academic conferences (NeurIPS, ICML, etc.). Free, no scraping, real bibliographic data. |
+| `YouTubeDataProvider` | specialized | Wired in when conference talk videos are a primary source. Free tier OK. |
+
+`fetch_url` is **not** a `SearchProvider` (it's URL → text, not query → URLs) but is in the same family architecturally. It composes `safe_fetch` (pinned-DNS, IP allowlist, redirect cap, body cap — already specified for F3) with a pluggable text extractor:
+
+| Extractor | When |
+|---|---|
+| **Jina Reader** (`r.jina.ai/<url>`) | Default — handles JS-heavy sites; free up to 1M tokens/mo. |
+| **Trafilatura** (in-process Python) | Local fallback for static HTML; no network dependency; used in Phase 0 tests. |
+| **Raw HTML** | Only when the caller explicitly asks (rare; for archival). |
+
+**Sub-agent provider routing** (which providers each sub-agent is wired to use):
+
+| Sub-agent | Default provider(s) | Notes |
+|---|---|---|
+| `external-search-agent` | `TavilyProvider` (lateral), `ExaProvider` (adjacent, second pass), `OpenAlexProvider` / `ArxivProvider` (when conference is academic) | The dispatch logic picks based on the conference taxonomy in `conference_corpus`. |
+| `influencer-finder-agent` | `TavilyProvider` (filtered to social domains), `RedditProvider` | X/LinkedIn deferred — see "Why no X / LinkedIn in v1" below. |
+| `theme-discovery-agent` | `ExaProvider` (cross-conference adjacency), `conference_corpus_read` (internal priors first, external only if corpus has gaps) | Internal corpus is always queried before any paid provider. |
+| `evidence-checker-agent` | **none** | Remains no-network per F11; checks against VFS + `memory_read` only. |
+
+**Cost + reproducibility — query cache:**
+
+Every `web_search` and `search_specialized` call hashes its `(provider, mode, query, params)` tuple and writes to `search_query_cache` (Aurora, 24h TTL). A repeated query within 24h returns the cached result. This:
+- Cuts cost (a typical Confitt run does 10–20 searches × $0.005 = ~$0.10, but agents iterating during development can do 10× that).
+- Makes runs **reproducible for replay** (`docs/data-posture-and-eval.md`) — replaying a 3-month-old run with mock-tool mode would otherwise drift because the live web has moved on; the cache row + an S3-archived copy of the full response let us replay deterministically.
+
+`SearchProvider.execute()` always writes the full provider response to `search_query_cache.response_jsonb` and to `s3://data-warehouse/search-responses/{year}/{month}/{cache_key}.json.gz`. The cache row is referenced from `agent_run_transcripts.payload_jsonb.search_cache_ref` so replay can re-hydrate.
+
+**Per-org quota** (in the existing `quotas` table): `search_queries_per_day` enforced at the `SearchProvider` layer; quota check is the first thing every provider impl does. Default: 500/day per org.
+
+**Security — same gates apply:**
+- All `SearchProvider` responses are wrapped in `<untrusted_external source="search:<provider>:<query_hash>">` before entering the LLM prompt (F4 fix).
+- The capability-gated tool router (F11) disables further `web_search` / `fetch_url` / `execute` calls in any turn that already contains `<untrusted_external>` content, forcing a user-mediated turn before the agent can chain.
+- SSRF defense in `safe_fetch` applies before any provider response can include URLs that get auto-fetched.
+
+**Why no X / LinkedIn in v1:**
+X API is now $100+/mo for any usable tier and the data licensing is restrictive; LinkedIn's API is largely closed to third parties. Both are deferred — the `influencer-finder-agent` covers the same ground via Tavily/Brave filtered to social-domain allowlists + Reddit, which is good enough for v1. Re-evaluate in Year 2 if customer demand justifies the cost and the legal review of X's developer terms passes.
 
 #### Data flywheel — proprietary signal capture (day-one instrumentation)
 
@@ -497,6 +559,8 @@ Core tables (Alembic-managed):
 - `datasets` (dataset_id, name, version, purpose, source_query, manifest_s3_key, row_count, langsmith_dataset_id, retention_until) — **immutable, semver-versioned** dataset registry. Five purposes: validation / regression / training / adversarial / golden. Each version's source rows are content-hashed in an S3 manifest so historical eval comparisons remain valid forever.
 - `eval_runs` (eval_run_id, dataset_id, model_version, prompt_template_version, harness_profile, triggered_by, scores_jsonb, per_row_scores_s3_key, langsmith_experiment_id, passed_gate) — every eval invocation (CI / manual / scheduled cron). The merge gate reads this table.
 - `model_versions` and `prompt_versions` — registries that record every model identifier and every prompt template version we deploy, with provider info, training-dataset version (for fine-tuned models), and deploy/retire timestamps. End-to-end lineage from "this prediction" → "the model that produced it" → "the dataset version that approved it" → "the source rows in that dataset".
+- `search_query_cache` (cache_key sha256, provider, mode, query_text, params_jsonb, response_jsonb, response_s3_key→`data-warehouse/search-responses/...`, hit_count, created_at, expires_at) — 24h TTL cache for `web_search` and `search_specialized` results. Cuts cost and makes runs **reproducible for replay** (`docs/data-posture-and-eval.md`) — replay re-hydrates from the cache row or its S3 archive instead of re-hitting the live web. Referenced from `agent_run_transcripts.payload_jsonb.search_cache_ref`.
+- `quotas` table extended with `search_queries_per_day` column (default 500/org/day; enforced at the `SearchProvider` layer).
 - `conference_corpus` (conference_id, year, theme_text, theme_embedding vector(1536), co_occurring_themes_jsonb, supporting_evidence_refs_jsonb, support_count, last_built_at) — aggregated, **k-anonymized (k≥5)** cross-user knowledge per conference. Read at run-start by `external-search-agent` and `theme-discovery-agent` as priors. Built nightly by an Aurora-side rollup job from `feedback_events` + `external_notes` artifacts under the TOS clause authorizing aggregated training.
 - `deck_shares` (deck_id, share_token, audience, expires_at, password_hash?, view_count, last_viewed_at) — public/external share links (Stage 5; schema laid down in Phase 0 so the foreign-key shape is stable).
 - `organizations` includes `stripe_customer_id` and `stripe_subscription_id` columns from day one (NULL until Stage 2) so we don't retro-migrate when billing lands.
@@ -871,7 +935,7 @@ Phases 0–4 below all live inside **Stage 1** (year 1, single-tenant multi-cust
 1. Initialize Nx workspace, pnpm + uv, base configs.
 2. Stand up empty `apps/web`, `apps/api`, `apps/agent` with hello-world endpoints / pages.
 3. Terraform bootstrap (state backend) + `network` + `data` + `data-warehouse` + `external/langgraph_cloud_connector` + `external/resend` modules in `dev`.
-4. Wire PostHog (browser + server SDK), Sentry, Resend, LangGraph Cloud connector — all reachable, even with no real traffic.
+4. Wire PostHog (browser + server SDK), Sentry, Resend, LangGraph Cloud connector — all reachable, even with no real traffic. Tavily / Exa / Jina / Brave API keys provisioned in Secrets Manager; `SearchProvider` interface + Trafilatura local extractor exist with passing unit tests; live provider impls are stubbed (Phase 2 turns them on).
 5. Lay down the **eight** training-grade tables empty: `feedback_events`, `conference_corpus`, `agent_run_transcripts`, `decision_snapshots`, `outcome_signals`, `quality_labels`, `datasets`, `eval_runs` (+ `model_versions`, `prompt_versions` registries). The schema must be fixed before any users exist; retrofits are expensive.
 6. Provision the `data-warehouse/` and `state-snapshots/` S3 buckets with their lifecycle policies.
 7. CI green.
@@ -893,6 +957,7 @@ Phases 0–4 below all live inside **Stage 1** (year 1, single-tenant multi-cust
 - `feedback_emit` instrumented from inside agent: `theme_proposed`, `theme_accepted`/`_rejected`/`_edited` events captured.
 - First `golden-v0` dataset hand-curated by founder + first eng lead — 20 examples covering the dimension matrix corners (industry vs. academic conference × engineering vs. exec audience × short vs. long deck).
 - `eval_runner` CLI exists and runs against `golden-v0`; results posted to a dashboard but not yet a deploy gate.
+- `TavilyProvider` (lateral) and `ExaProvider` (adjacent) shipped live; `fetch_url` composes `safe_fetch` + Jina Reader. `search_query_cache` writing on every call; cache-hit ratio surfaced on the cost dashboard. Brave kept flag-off behind `SEARCH_FALLBACK=brave`, exercised only in failure-injection tests.
 
 **Phase 3 — Discovery + synthesis sub-agents + interrupts + counterfactuals** *[Stage 1]*
 - `external-search-agent`, `influencer-finder-agent`, `theme-discovery-agent`, `evidence-checker-agent`, `insight-synthesizer-agent` implemented.
@@ -901,6 +966,7 @@ Phases 0–4 below all live inside **Stage 1** (year 1, single-tenant multi-cust
 - `interrupt_resumed`, `slide_edited`, `design_proposal_chosen`, `deck_exported`, `deck_shared`, `deck_share_viewed`, `evidence_link_opened` events captured.
 - `decision_snapshots` writes wired into every interrupt-emission path; `candidates` array always populated with the full alternative set, not just the chosen one. Counterfactuals are gold for Year-2 differentiator #1.
 - Nightly outcome-attribution job lands; `outcome_signals` rows start accumulating.
+- **Specialized search providers** land per use case: `RedditProvider` for `influencer-finder-agent`; `OpenAlexProvider` + `ArxivProvider` for `external-search-agent` when the conference taxonomy in `conference_corpus` flags academic. `YouTubeDataProvider` deferred unless a design partner asks.
 - Replay harness (mock-tool mode) shipped with a CI smoke test.
 - First `regression-v0` dataset auto-promoted from Phase 2 production runs; `eval_runner` becomes a PR-time check (advisory; not yet blocking merge).
 - In-app `/admin/label` surface live for design partners and the internal team.
@@ -945,6 +1011,10 @@ Scaffolding:
 - `apps/api/src/confitt_api/analytics/posthog.py` — PostHog server-side SDK wrapper; the `capture()` helper enforces hashed-id usage and strips raw content fields before send.
 - `apps/api/src/confitt_api/feedback/events.py` — `POST /feedback_events` endpoint + the shared `FeedbackWriter` used by both the API and the agent's `feedback_emit` host tool.
 - `apps/api/src/confitt_api/corpus/builder.py` + scheduled task — nightly Aurora-side rollup job that promotes `feedback_events` aggregates into `conference_corpus` with k-anonymity (k≥5) enforcement.
+- `apps/agent/src/confitt_agent/search/provider.py` — `SearchProvider` abstract interface (parallel to `LLMProvider`) with `execute(mode, query, params)`, `mode in {'lateral','adjacent','specialized:<source>'}`. Owns the cache lookup, quota check, response archival to S3, and `<untrusted_external>` wrapping. Every impl is a small file alongside.
+- `apps/agent/src/confitt_agent/search/providers/{tavily,exa,brave,reddit,openalex,arxiv,youtube}.py` — one per registered impl. Tavily + Exa + Jina (via `fetch_url`) ship in Phase 2; Brave wired in Phase 0 for failure-injection tests but flag-gated off in real runs; specialized providers land per-sub-agent.
+- `apps/agent/src/confitt_agent/search/cache.py` — `search_query_cache` read/write helper; 24h TTL; S3 archival of full response bodies for replay.
+- `apps/agent/src/confitt_agent/tools/fetch_url.py` — composes existing `safe_fetch` (F3) with a pluggable text extractor (`JinaReader` default, `Trafilatura` local fallback, raw passthrough). Returns the extracted text wrapped in `<untrusted_external source="fetch:<host>">`.
 - `apps/agent/src/confitt_agent/transcripts/writer.py` — write-behind queue from the OTel callback handler into `agent_run_transcripts`; keeps capture off the user-facing latency path.
 - `apps/agent/src/confitt_agent/decisions/snapshot.py` — captures `decision_snapshots` rows at every interrupt-emission point; serializes `candidates` (counterfactuals) + writes the full agent state to S3 under `state-snapshots/{run_id}/{snapshot_id}.json.gz`.
 - `apps/api/src/confitt_api/outcomes/attribution.py` + nightly job — joins fresh `feedback_events` (deck_shared, recipient_view, theme_reused_in_followup, user_returned) back to originating `decision_snapshots` and emits `outcome_signals` rows. Phase 3 deliverable.
@@ -953,7 +1023,7 @@ Scaffolding:
 - `tools/eval_runner/` (CLI + library) — runs a pinned model + prompt set against a named dataset version, computes scores via the LLM-judge + heuristic scorers, writes `eval_runs` rows, mirrors the experiment to LangSmith. Used by CI and by the production-eval cron. Phase 2 (advisory) → Phase 4 (deploy gate).
 - `tools/dataset_curator/` — promotes production rows into named datasets per the promotion rules (e.g., regression dataset's "shared + no thumb-down + edits < N% chars"); writes immutable manifests to S3; bumps `datasets.version`.
 - `dbt/` — dbt project rooted at the workspace root: `models/staging/` for the Parquet-mirror sources, `models/marts/` for `dim_user`, `dim_conference`, `fact_decisions`, `fact_outcomes`, `agg_quality_by_dimension`, `agg_coverage_by_segment` (the gap report).
-- Alembic migration `0002_data_posture.sql` — adds `agent_run_transcripts`, `decision_snapshots`, `outcome_signals`, `quality_labels`, `datasets`, `eval_runs`, `model_versions`, `prompt_versions` tables; partitions `agent_run_transcripts` by month + `org_id`; INSERT-only RLS policies; `tombstoned` flag column for soft-delete.
+- Alembic migration `0002_data_posture.sql` — adds `agent_run_transcripts`, `decision_snapshots`, `outcome_signals`, `quality_labels`, `datasets`, `eval_runs`, `model_versions`, `prompt_versions`, **`search_query_cache`** tables; extends `quotas` with `search_queries_per_day`; partitions `agent_run_transcripts` by month + `org_id`; INSERT-only RLS policies; `tombstoned` flag column for soft-delete.
 - `apps/agent/src/confitt_agent/langgraph_cloud/client.py` — typed SDK wrapper around `langgraph-sdk` Cloud client (run create, stream, resume, cancel). Stage 1 backend.
 - `apps/web/src/lib/posthog.ts` — PostHog browser SDK initialization; identifies users by hashed id after WorkOS login.
 - `apps/agent/src/confitt_agent/otel/langgraph_callbacks.py` — LangGraph callback handler that emits `agent.{run,subagent,tool_call,llm_call,skill_load,interrupt,memory_op}` spans into the OTel exporter; tags every span with `org_id` / `user_id` / `project_id` / `run_id`
@@ -1010,6 +1080,7 @@ Functional:
 5k. LangGraph Cloud connector smoke: a Phase-0 test against a sandbox LangGraph Cloud workspace creates a run, streams two events, resumes after an interrupt, and verifies the inbound webhook is HMAC-rejected when the signature is wrong or the timestamp is older than 5 minutes.
 5l. Capture-pipeline smoke: a stub agent run that issues 3 LLM calls + 2 tool calls + 1 interrupt produces (i) 6+ rows in `agent_run_transcripts` with monotonic `seq` per run and a non-null `langsmith_trace_id` cross-referencing the LangSmith trace; (ii) 1 row in `decision_snapshots` with `candidates` containing the interrupt's full alternative set (not just the chosen one); (iii) the OTel write-behind queue does not add measurable latency (p95 < 5ms overhead). A user-level GDPR-delete test purges all four tables for a synthetic user but leaves k≥5-anonymized `conference_corpus` rows intact.
 5m. Eval-runner smoke: against a synthetic 10-row `golden-v0` dataset, `eval_runner --dataset golden-v0 --model-pin <test>` writes an `eval_runs` row with per-dimension scores, mirrors the experiment to LangSmith (mocked SDK in test), and exits non-zero when a synthetic regression is injected. Validates the wiring before the deploy gate goes live in Phase 4.
+5n. Search-provider smoke: with VCR-recorded Tavily / Exa / Jina fixtures (no live network), `web_search(query="x", mode="lateral")` round-trips through `TavilyProvider` and writes a `search_query_cache` row plus the response archive to `s3://data-warehouse/search-responses/...`; a second identical call returns from cache without hitting the recorded fixture. Switching `mode="adjacent"` routes to `ExaProvider`. Flipping `SEARCH_FALLBACK=brave` after injecting a Tavily 5xx routes the call to `BraveProvider` and the failover is captured in the `agent.tool_call` OTel span. `fetch_url(<test_url>)` returns Jina-extracted markdown wrapped in `<untrusted_external source="fetch:<host>">`; the capability-gated router (F11) then denies further `web_search` / `fetch_url` / `execute` calls in the same turn. Exceeding `quotas.search_queries_per_day` returns a structured error without contacting the provider.
 6. `cd infra/terraform/envs/dev && terraform init && terraform plan` — produces a plan with no errors against a sandbox AWS account.
 7. Run `nx affected -t test` from a clean checkout in CI; CI passes.
 

@@ -108,7 +108,18 @@ Ordered by net expected value at year-2 scale. The top items are about real mone
 **Regression risk:** **Very high.** A sandbox-escape bug in our own implementation is a P0 security incident. Modal carries that risk for us today.
 **Recommendation:** **Almost never.** Only if a customer-specific compliance requirement (e.g. FedRAMP) forces it. Even then, prefer LangSmith microVM sandboxes or Daytona as alternatives before rolling our own.
 
-### 10. Bedrock + Anthropic → strategic mix with open-weight models
+### 10. Tavily → Brave Search (or self-hosted SearXNG) for lateral search
+
+**Trigger:** Tavily spend > $300/mo (~60K queries/mo, roughly 3000+ active runs).
+**Savings:** Tavily basic is ~$0.005/query, advanced ~$0.008. Brave Search Pro is ~$0.003/query and has its own independent index. Self-hosted SearXNG fronting Brave + Mojeek + Marginalia is ~$0.001/query realized (basically just compute) but adds ops burden. **~$200–500/mo at the trigger threshold.**
+**Engineering cost:** Trivial for Brave — the `SearchProvider` abstraction already has `BraveProvider` registered as a fallback from Phase 0; promote it to the default by flipping `SEARCH_PRIMARY=brave` and re-running the eval suite to confirm no quality regression on the lateral-search benchmark. ~1 day. SearXNG self-host is a 1–2 week project plus ongoing maintenance.
+**Reversibility:** **Total** for Brave (env var flip). SearXNG is medium (data layer fine, ops layer needs decommissioning).
+**Regression risk:** Brave's index is different from Tavily's; the LLM-judge eval on the `search-quality` dataset must show parity before cutover. Quality on long-tail conference recap blogs is the bit that varies most.
+**Recommendation:** **Promote Brave to primary in Year 2 if Tavily price/quality drift makes the math work.** Self-hosted SearXNG only if data sovereignty (enterprise) or extreme volume forces it. Keep Tavily registered as a fallback flip even after promotion — provider diversity is operational insurance.
+
+Adjacent search (Exa) has no good alternative at present; keep it regardless of cost.
+
+### 11. Bedrock + Anthropic → strategic mix with open-weight models
 
 **Trigger:** continuous, regardless of stage. Already supported by the `LLMProvider` abstraction.
 **Savings:** Per-token economics shift across providers; open-weight models on Bedrock (Llama 3.x, Mistral) or via Together/Fireworks can run 5–20× cheaper for narrow sub-agents like `evidence-checker-agent` or `session-summarizer-agent`. **Variable savings, potentially substantial** if we route 30–50% of sub-agent calls to cheaper models.
@@ -131,8 +142,8 @@ In rough chronological order of when these triggers are likely to fire:
 
 1. **Q1 year 2** — Aurora RIs (#3), VPC endpoint expansion (#4). Cheap, fast, no risk.
 2. **Q2 year 2** — Whisper migration (#1) — biggest savings, decent engineering investment.
-3. **Q3 year 2** — Textract migration (#5) if volume justifies.
+3. **Q3 year 2** — Textract migration (#5) if volume justifies; Tavily → Brave primary swap (#10) if search-quality eval allows.
 4. **Year 3+** — Stage-3 single-tenant pivot (#2, #8) when the first enterprise contract requires it.
-5. **Ongoing** — LLM provider optimization (#10) as normal eval hygiene.
+5. **Ongoing** — LLM provider optimization (#11) as normal eval hygiene.
 
 The deliberately-defaulted-to-buy decisions in `docs/plan.md` give us 12–18 months of focus on product. This roadmap is what we look at on the day a second engineer starts — not before.
