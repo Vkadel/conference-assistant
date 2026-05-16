@@ -639,11 +639,46 @@ Anything below the FastAPI line is considered **prompt-injectable**: user upload
 
 Skills are **first-party code** in `apps/agent/skills/`, code-reviewed and version-pinned with the rest of the repo. No dynamic skill loading from S3 or the database in v1. If we later support user-authored skills, they execute only in the sandbox and never have access to host tools.
 
-### Secrets
+### Secrets management
 
-- WorkOS API key, Anthropic API key, Modal token, Bedrock-callable role — all in AWS Secrets Manager, rotated quarterly, read by ECS task role only.
-- LangGraph Platform → FastAPI webhook authenticated with HMAC signature using a secret in Secrets Manager.
-- No secrets in environment variables of any container image.
+**Prototype phase (now): `.env` files, gitignored.** While we are building the local prototype to validate functional assumptions, every secret lives in a per-app `.env` file (`apps/api/.env`, `apps/agent/.env`, `apps/web/.env.local`). Each is gitignored. A committed `.env.example` per app documents the required keys with placeholder values so a new contributor can copy-and-fill in minutes. The author manages keys manually from each vendor's portal.
+
+This is **deliberately sub-optimal** for an eventual production system, but it is the right trade for the prototype: zero infra to provision, zero auth flows to debug, fastest possible path from `git clone` to a running pipeline.
+
+Two guardrails are mandatory even now:
+1. **`.gitignore` blocks `.env` and `.env.local`** at the repo root before any keys are added.
+2. **`gitleaks` pre-commit hook** (in `.pre-commit-config.yaml`) catches accidental commits of API-key-shaped strings.
+3. **GitHub secret-scanning** with push protection on for the private repo (free; one-click enable).
+
+That's it. No vault, no SSO, no CLI, no OIDC.
+
+#### Graduation triggers
+
+Move to the production secrets stack documented below when **any** of these fires:
+
+- First production deploy on AWS (any service handling real user traffic).
+- Second engineer joins the project.
+- First user that isn't the author signs in (because their data deserves real secret hygiene).
+- A `.env` file leaks (rotate everything, then migrate same day — don't repeat the mistake).
+
+#### Production stack (deferred, sketched here so we don't redesign later)
+
+When graduation fires, the target end state is:
+
+- **AWS Secrets Manager** as the single source of truth for every secret. Naming convention `{env}/{vendor-or-service}/{purpose}`.
+- **Per-environment AWS-account separation** (`dev` / `prod` / Stage-3 `prod-enterprise-<customer>`).
+- **Local-dev access**: AWS SSO + IAM Identity Center + a thin `confitt secrets run --profile <app>` CLI that fetches named secrets into a child process env (memory only, no disk). A `secrets-profiles.yaml` at repo root maps each app to its required secret names.
+- **CI access**: GitHub Actions → AWS via OpenID Connect federation, no long-lived AWS keys in GitHub.
+- **Rotation**: AWS-native for Aurora; 90-day cadence for signing secrets; quarterly runbook for vendor API keys; CI fails closed at 120-day age.
+- **Audit**: CloudTrail alarms on prod-secret reads from unexpected principals.
+- **Inventory**: `docs/secrets-inventory.md` listing every secret with owner, blast radius, rotation cadence, consumer.
+- **Break-glass**: `docs/secrets-runbook.md` with per-vendor rotation steps.
+- **1Password Business** for **human portal access only** (vendor dashboards, AWS root, Stripe console) — separate from app secrets.
+- **No secrets in container image env vars or build args.**
+- **Sandbox hygiene preserved from F2/F6**: Modal sandboxes hold no long-lived secrets; short-lived STS tokens only; sandbox never calls Bedrock/Anthropic/Tavily directly — those go through the host.
+- **Inter-service signing**: LangGraph Cloud → FastAPI webhook uses HMAC-SHA256 + timestamp + nonce (F14); Stripe webhook (Stage 2) uses Stripe's native HMAC.
+
+The full design rationale and the rejected alternatives (1Password for app secrets, SOPS + git-encrypted, Doppler, etc.) will land in `docs/secrets-management.md` when graduation fires. Until then, this sketch is enough to avoid painting ourselves into a corner.
 
 ### Distributed observability layer
 
