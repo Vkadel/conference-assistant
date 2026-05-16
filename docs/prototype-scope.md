@@ -79,6 +79,8 @@ The author does **not** provide URLs or external context — the agent has to fi
 | `agent_run_transcripts` | **Written** to local Postgres | Same reasoning — we want real run history from the first run for replay/eval later. |
 | `outcome_signals` + nightly attribution job | **Skipped** for prototype | Author is the only "user"; lagged outcomes don't exist yet. |
 | `conference_corpus` rollups | **Skipped** for prototype | Needs k≥5 users; not meaningful for one author. |
+| **LLM-judge for theme-quality** | **Real** | Calibrated against the author's rubric scores; runs after every agent run alongside the manual scoring page. Closes the loop from "subjective vibe" to "measurable, comparable." |
+| **`golden-v0` dataset** | **Built incrementally as a deliverable** | Every theme the author scores becomes a row. Target: 20 rows by end of validation phase, drawn from at least 2 distinct conferences. This is the first asset that compounds beyond the prototype. |
 | LangSmith integration | **On**, free tier | Useful for trace debugging during prototype iteration. |
 | PostHog / Sentry / OTel / Grafana | **All stubbed** | Stdout + LangSmith are sufficient observability for a one-laptop prototype. |
 | Secrets | **`.env` per app** + `.env.example` + gitleaks pre-commit + `.gitignore` | Per the secrets decision; no vault. |
@@ -89,14 +91,15 @@ The author does **not** provide URLs or external context — the agent has to fi
 
 ## Runtime topology
 
+Fully local — no LangGraph Cloud, no AWS, no managed services. The whole stack runs on one laptop.
+
 ```
-docker-compose up      # postgres:16 + pgvector
+docker-compose up      # postgres:16 + pgvector + LangGraph OSS server on :2024
 pnpm dev:web           # Next.js on :3000
-uv run langgraph dev   # LangGraph local on :2024 (the agent process)
 uv run uvicorn         # FastAPI on :8000 (API + SSE proxy)
 ```
 
-Four processes. Two terminals. One browser tab. That's the entire prototype runtime.
+Three processes. Two terminals. One browser tab. That's the entire prototype runtime. Anthropic + Tavily + Exa + Jina are reached over the public internet from the API/agent processes using `.env` keys; no other network dependencies.
 
 ## The validation session — what the author actually does
 
@@ -106,15 +109,25 @@ Four processes. Two terminals. One browser tab. That's the entire prototype runt
 4. **Watch the agent work**: stream of sub-agent dispatch events in chat — OCR progress, transcription progress, external search ("found 7 recap posts about NeurIPS 2025"), theme clustering. Author makes a coffee.
 5. **Theme-confirmation interrupt**: chat shows 3–5 candidate themes with evidence references inline. Author accepts/rejects/edits.
 6. **Deck render**: agent produces `.html`; chat shows a download link; author opens it.
-7. **Score**: a `/admin/score-themes` page presents each proposed theme (accepted or not) against the 5-dimension rubric; author scores each. Scores write to `quality_labels`.
+7. **Score** (manual): a `/admin/score-themes/[run_id]` page presents each proposed theme (accepted or not) against the 5-dimension rubric; author scores each. Scores write to `quality_labels` with `source = 'expert:vir'`.
+8. **LLM-judge runs in the background** on the same themes; its per-dimension scores write to `quality_labels` with `source = 'llm_judge:v0'`. Side-by-side comparison view on the same page surfaces disagreements — these are the most valuable data points for refining the judge prompt.
 
-Expected wall-clock: ~5–10 min from "drop folder" to "themes proposed" (mostly bounded by OCR + transcription + external search). ~2–5 min from "themes accepted" to "deck ready."
+Expected wall-clock: ~5–10 min from "drop folder" to "themes proposed" (mostly bounded by OCR + transcription + external search). ~2–5 min from "themes accepted" to "deck ready." Manual scoring of 3–5 themes takes the author ~3 min.
 
 ## Success / failure criteria
 
-**Success**: For the test conference, ≥ 2 of 3 proposed themes score mean ≥ 3.5 on the rubric. Author can articulate at least one of those themes as something they would actually put in the deck.
+**Per-run success**: ≥ 2 of 3 proposed themes score mean ≥ 3.5 on the author's manual rubric. Author can articulate at least one of those themes as something they would actually put in the deck.
+
+**Validation-prototype success** (the 4–6-week deliverable as a whole, not any single run): three things land together —
+1. Per-run success on **at least two** distinct real conferences (i.e. the agent is not over-fit to one author + one event).
+2. **`golden-v0` dataset is real**: ≥ 20 hand-scored theme rows in `quality_labels` across the two conferences, with both passing and failing examples.
+3. **LLM-judge agreement**: an LLM-judge prompt that, against the 20 golden rows, achieves Cohen's κ ≥ 0.6 vs. the author's labels per dimension. This is what makes the eval loop self-sustaining beyond the prototype — we can score new themes without burning author hours every time.
+
+If all three land, we have proof-of-concept for both the product (themes are insightful) and the eval moat (we can measure insight at scale).
 
 **Soft failure (interesting)**: Themes are coherent but score 2.5–3.5 — feels like good summary, not insight. Indicates the orchestration works but the prompts / theme-discovery sub-agent need iteration. Iterate, don't abandon.
+
+**LLM-judge soft failure**: Themes score well on the rubric but the LLM-judge cannot agree with the author (κ < 0.4). Indicates the rubric is in the author's head, not in writing — refine the rubric language and the judge prompt together.
 
 **Hard failure**: Themes are incoherent, contradictory, ungrounded in the evidence, or the pipeline crashes. Indicates a structural problem — sub-agent boundaries are wrong, evidence-checker isn't doing its job, or context is exploding. Re-architect before continuing.
 
@@ -148,11 +161,13 @@ These are deferred to later phases. They are not load-bearing on the insight-qua
 
 ## Next steps (post-spec-approval)
 
-1. Scaffold the monorepo: Nx + pnpm + uv + Python 3.13 + Next.js + FastAPI + LangGraph dev setup.
-2. Bring up `docker-compose.yml` for Postgres + pgvector.
-3. Write Alembic migration `0001_prototype.sql` with the minimum table set actually used at runtime: `projects`, `artifacts`, `agent_runs`, `interrupts`, `themes`, `decks`, `user_memories`, `quality_labels`, `agent_run_transcripts`, `decision_snapshots`, `feedback_events`. Defer the rest.
-4. Implement the orchestrator skeleton + the seven sub-agents listed in scope, each as small files calling Anthropic + the search providers.
-5. Wire the Next.js chat UI with SSE + interrupt cards + the scoring page.
-6. Author runs against the test conference. We iterate prompts until success/failure criterion is hit.
+1. Scaffold the monorepo: Nx + pnpm + uv + Python 3.13 + Next.js + FastAPI + LangGraph OSS local setup. Single `docker-compose.yml` brings up Postgres + pgvector + the LangGraph OSS server (fully local; no LangGraph Cloud).
+2. Write Alembic migration `0001_prototype.sql` with the minimum table set actually used at runtime: `projects`, `artifacts`, `agent_runs`, `interrupts`, `themes`, `decks`, `user_memories`, `quality_labels`, `agent_run_transcripts`, `decision_snapshots`, `feedback_events`. Defer the rest.
+3. Implement the orchestrator skeleton + the seven sub-agents listed in scope, each as small files calling Anthropic + the search providers.
+4. Wire the Next.js chat UI with SSE + interrupt cards + the deck preview + the scoring page.
+5. Build the LLM-judge: a single prompt that takes `(project_state, theme, evidence_refs)` and returns per-dimension scores. Calibrate against the author's first 10 scored themes; iterate the judge prompt until κ ≥ 0.6.
+6. Author runs against **conference #1**. Iterate prompts + sub-agent boundaries until per-run success criterion is hit on conference #1.
+7. Author runs against **conference #2** (different field / different audience). Confirms the agent generalizes, not over-fits.
+8. Once both runs pass and `golden-v0` has ≥ 20 rows, write the LLM-judge calibration report and the first eval-runner CLI invocation. Validation-prototype success criterion satisfied.
 
-The expected delivery shape: **one PR per layer** (scaffolding, DB + migration, agent skeleton + sub-agents, frontend, scoring UI) so each is reviewable in isolation. Total: ~5–7 PRs to get to first end-to-end run.
+The expected delivery shape: **one PR per layer** (scaffolding, DB + migration, agent skeleton + sub-agents, frontend, scoring UI, LLM-judge + eval-runner) so each is reviewable in isolation. Total: ~6–8 PRs to get from empty repo to validation-prototype success.
