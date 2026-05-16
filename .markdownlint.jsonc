@@ -1,0 +1,63 @@
+// markdownlint config. Rule reference:
+// https://github.com/DavidAnson/markdownlint/blob/main/doc/Rules.md
+{
+  "default": true,
+
+  // MD013 (line-length): off. Long-form prose in `docs/` and `AGENTS.md` is
+  // intentionally not wrapped — we want diff-friendly one-sentence-per-line
+  // editing without enforcing a column.
+  "MD013": false,
+
+  // MD033 (no-inline-html): allow specific tags. We use `<untrusted_external>`
+  // and `<async_result>` in agent prompt examples, plus standard HTML for
+  // collapsible sections.
+  "MD033": {
+    "allowed_elements": [
+      "br",
+      "details",
+      "summary",
+      "kbd",
+      "sub",
+      "sup",
+      "untrusted_external",
+      "async_result"
+    ]
+  },
+
+  // MD041 (first-line-h1): off. Some files (changelogs, fragments) start with
+  // metadata or quotes.
+  "MD041": false,
+
+  // MD024 (no-duplicate-heading): allow when nested under different parents
+  // (common in eval / migration docs with repeated "Schema" / "Rationale").
+  "MD024": { "siblings_only": true },
+
+  // MD036 (no-emphasis-as-heading): off. We intentionally use bold for
+  // sub-section call-outs (e.g. "**Why:**", "**How to apply:**").
+  "MD036": false,
+
+  // MD026 (no-trailing-punctuation in heading): keep enabled but allow `?`.
+  "MD026": { "punctuation": ".,;:!" },
+
+  // MD007 (ul-indent): 2 spaces, matching `.editorconfig`.
+  "MD007": { "indent": 2 },
+
+  // MD029 (ordered-list prefix): require `1.` style — simpler diffs when
+  // inserting items.
+  "MD029": { "style": "one" },
+
+  // MD040 (fenced-code-language): require a language tag on every fence so
+  // syntax highlighting and copy-paste behavior are consistent.
+  "MD040": true,
+
+  // MD046 (code-block-style): require fenced (``` ```) over indented.
+  "MD046": { "style": "fenced" },
+
+  // MD048 (code-fence-style): backticks, not tildes.
+  "MD048": { "style": "backtick" },
+
+  // MD049 (emphasis-style) and MD050 (strong-style): underscores for emphasis,
+  // double asterisks for strong — matches the existing docs.
+  "MD049": { "style": "underscore" },
+  "MD050": { "style": "asterisk" }
+}
