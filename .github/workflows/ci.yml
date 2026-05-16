@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: lint + typecheck + unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+        with:
+          fetch-depth: 0  # Nx affected needs main branch history
+
+      - name: Set up Python
+        uses: actions/setup-python@0a5c61591373683505ea898e09a3ea4f39ef2b9c # v5.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@9c8b34c4f3d6b9b3dd5e9f0eb1f8b7f7d8b9c3a4 # v3.2.4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
+
+      - name: Set up Node
+        uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "24"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3.0.0
+        with:
+          version: "11"
+          run_install: false
+
+      - name: Install Python deps
+        run: uv sync --all-groups
+
+      - name: Install Node deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint (Nx)
+        run: pnpm exec nx run-many -t lint
+
+      - name: Typecheck (Nx)
+        run: pnpm exec nx run-many -t typecheck
+
+      - name: Unit tests (Nx)
+        run: pnpm exec nx run-many -t test

@@ -1,0 +1,29 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "api",
+  "projectType": "application",
+  "sourceRoot": "apps/api/src",
+  "tags": ["lang:python", "type:app"],
+  "targets": {
+    "lint": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make lint", "cwd": "apps/api" }
+    },
+    "format": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make format", "cwd": "apps/api" }
+    },
+    "typecheck": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make typecheck", "cwd": "apps/api" }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make test", "cwd": "apps/api" }
+    },
+    "test:int": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make test-int", "cwd": "apps/api" }
+    }
+  }
+}

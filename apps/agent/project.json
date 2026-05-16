@@ -1,0 +1,29 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "agent",
+  "projectType": "application",
+  "sourceRoot": "apps/agent/src",
+  "tags": ["lang:python", "type:app"],
+  "targets": {
+    "lint": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make lint", "cwd": "apps/agent" }
+    },
+    "format": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make format", "cwd": "apps/agent" }
+    },
+    "typecheck": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make typecheck", "cwd": "apps/agent" }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "options": { "command": "make test", "cwd": "apps/agent" }
+    },
+    "dev": {
+      "executor": "nx:run-commands",
+      "options": { "command": "uv run langgraph dev", "cwd": "apps/agent" }
+    }
+  }
+}

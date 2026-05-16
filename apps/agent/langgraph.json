@@ -1,0 +1,7 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "confitt": "./src/confitt_agent/graph.py:agent"
+  },
+  "env": ".env"
+}
