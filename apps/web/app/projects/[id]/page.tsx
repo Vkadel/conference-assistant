@@ -82,10 +82,11 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           </section>
 
           <section className="mt-10">
-            <h2 className="text-xs uppercase tracking-wider text-zinc-500">3. Review images</h2>
+            <h2 className="text-xs uppercase tracking-wider text-zinc-500">3. Images</h2>
             <p className="mt-2 text-sm text-zinc-400">
-              Each image&apos;s structured analysis appears here. Click ✏️ to edit, ↻ to redo with a
-              correction hint.
+              Thumbnails appear as soon as upload completes. Each card shows the structured analysis
+              once extraction finishes. Use 🗑 to remove an image uploaded by mistake, ✏️ to edit an
+              analysis, ↻ to redo it with a correction hint.
             </p>
             <div className="mt-4">
               <ImageCarouselPanel projectId={id} />

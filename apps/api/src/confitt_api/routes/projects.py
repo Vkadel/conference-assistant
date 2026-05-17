@@ -322,6 +322,27 @@ async def create_run(
 # ─── Deck retrieval (PR8b) ─────────────────────────────────────────────────
 
 
+@router.get("/{project_id}/artifacts", response_model=list[ArtifactResponse])
+async def list_artifacts(
+    project_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[ArtifactResponse]:
+    """List every artifact uploaded to a project, oldest first.
+
+    Used by the image-gallery UI to render thumbnails as soon as upload
+    completes — well before extraction has produced an image_analysis.
+    """
+    from sqlalchemy import select as _select  # noqa: PLC0415  # local-only
+
+    stmt = (
+        _select(Artifact)
+        .where(Artifact.project_id == project_id)
+        .order_by(Artifact.created_at.asc())
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [ArtifactResponse.model_validate(r) for r in rows]
+
+
 @router.get("/{project_id}/artifacts/{artifact_id}/content", response_class=Response)
 async def get_artifact_content(
     project_id: UUID,
@@ -330,9 +351,8 @@ async def get_artifact_content(
 ) -> Response:
     """Serve the raw bytes of an artifact (image, audio, etc).
 
-    Used by the image-carousel UI to render the analyzed photo alongside
-    its structured analysis. Streams the file from the VFS with the
-    artifact's recorded MIME type.
+    Used by the image-gallery UI to render the original photo. Streams
+    the file from the VFS with the artifact's recorded MIME type.
     """
     artifact = await session.get(Artifact, artifact_id)
     if artifact is None or artifact.project_id != project_id:
@@ -344,6 +364,52 @@ async def get_artifact_content(
 
     content = vfs.read(artifact.vfs_path)
     return Response(content=content, media_type=artifact.mime)
+
+
+@router.delete(
+    "/{project_id}/artifacts/{artifact_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_artifact(
+    project_id: UUID,
+    artifact_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> Response:
+    """Delete an artifact: the DB row, all cascade rows, and the VFS file.
+
+    `image_analyses` and any other rows with `ON DELETE CASCADE` go away
+    automatically. The VFS file is removed best-effort — if it's already
+    missing we still complete the DB delete so the user isn't stuck with
+    an unreachable row.
+    """
+    artifact = await session.get(Artifact, artifact_id)
+    if artifact is None or artifact.project_id != project_id:
+        raise HTTPException(status_code=404, detail="artifact not found")
+
+    vfs_path = artifact.vfs_path
+    await session.delete(artifact)
+    await session.commit()
+
+    # Best-effort: remove the file from the VFS. If anything goes wrong
+    # (already gone, permission issue), log and move on — the DB is the
+    # source of truth and that's already consistent. Offloaded to a thread
+    # so the async handler doesn't block on disk I/O.
+    import asyncio  # noqa: PLC0415  # local-only
+
+    vfs = _vfs()
+    if vfs.exists(vfs_path):
+        await asyncio.to_thread(_unlink_quiet, get_settings().vfs_root, vfs_path)
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _unlink_quiet(vfs_root: str, vfs_path: str) -> None:
+    """Best-effort delete of a VFS file. Swallows OS errors."""
+    try:
+        abs_path = Path(vfs_root).expanduser().resolve() / vfs_path
+        abs_path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 @router.get("/{project_id}/runs/{run_id}/deck", response_class=Response)

@@ -98,6 +98,26 @@ export async function getProject(id: string, baseUrl: string = API_BASE): Promis
   return (await response.json()) as Project;
 }
 
+export async function listArtifacts(
+  projectId: string,
+  baseUrl: string = API_BASE,
+): Promise<Artifact[]> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/artifacts`);
+  if (!r.ok) throw new Error(`GET artifacts ${r.status}: ${await r.text()}`);
+  return (await r.json()) as Artifact[];
+}
+
+export async function deleteArtifact(
+  projectId: string,
+  artifactId: string,
+  baseUrl: string = API_BASE,
+): Promise<void> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/artifacts/${artifactId}`, {
+    method: "DELETE",
+  });
+  if (!r.ok) throw new Error(`DELETE artifact ${r.status}: ${await r.text()}`);
+}
+
 export async function uploadArtifact(
   projectId: string,
   file: File,
