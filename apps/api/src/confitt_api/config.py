@@ -28,6 +28,23 @@ class Settings(BaseSettings):
         default_factory=lambda: ["http://localhost:3000"],
         description="Allowed origins for the Next.js dev server.",
     )
+    vfs_root: str = Field(
+        default="./vfs",
+        description="Filesystem root for the prototype VFS (per AGENTS.md "
+        "'shape of code' rule — same interface as the future S3VfsBackend).",
+    )
+    user_id: str = Field(
+        default="dev-user",
+        description="Hardcoded single-user id for prototype (per docs/prototype-scope.md).",
+    )
+    langgraph_url: str = Field(
+        default="http://localhost:2024",
+        description="URL of the local `langgraph dev` server.",
+    )
+    langgraph_graph_id: str = Field(
+        default="confitt",
+        description="Graph id declared in apps/agent/langgraph.json.",
+    )
 
 
 @lru_cache(maxsize=1)
