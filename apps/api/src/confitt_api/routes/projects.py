@@ -322,6 +322,30 @@ async def create_run(
 # ─── Deck retrieval (PR8b) ─────────────────────────────────────────────────
 
 
+@router.get("/{project_id}/artifacts/{artifact_id}/content", response_class=Response)
+async def get_artifact_content(
+    project_id: UUID,
+    artifact_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> Response:
+    """Serve the raw bytes of an artifact (image, audio, etc).
+
+    Used by the image-carousel UI to render the analyzed photo alongside
+    its structured analysis. Streams the file from the VFS with the
+    artifact's recorded MIME type.
+    """
+    artifact = await session.get(Artifact, artifact_id)
+    if artifact is None or artifact.project_id != project_id:
+        raise HTTPException(status_code=404, detail="artifact not found")
+
+    vfs = _vfs()
+    if not vfs.exists(artifact.vfs_path):
+        raise HTTPException(status_code=404, detail="artifact file missing from VFS")
+
+    content = vfs.read(artifact.vfs_path)
+    return Response(content=content, media_type=artifact.mime)
+
+
 @router.get("/{project_id}/runs/{run_id}/deck", response_class=Response)
 async def get_run_deck(
     project_id: UUID,
