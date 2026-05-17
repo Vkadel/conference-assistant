@@ -1,51 +1,77 @@
 """Confitt orchestrator graph entry point.
 
-PR3 surface: ocr-agent (async) + theme-discovery-agent (sync) + propose_themes
-host tool wired as an HITL interrupt. The orchestrator owns the workflow:
+PR5 surface: ocr-agent + transcribe-agent + theme-discovery-agent +
+propose_themes HITL interrupt. The orchestrator owns the workflow:
 
-    user message → task(ocr-agent) → task(theme-discovery-agent) →
-    propose_themes(...)  [HITL pause]  → final reply with confirmed themes
+    user message (photo paths + audio paths)
+      → task(ocr-agent)
+      → task(transcribe-agent)
+      → task(theme-discovery-agent, combined)
+      → propose_themes(...)  [HITL pause]
+      → final reply with confirmed themes
 
 See AGENTS.md § "How we build agents" and docs/prototype-scope.md.
 """
+
+from typing import Any
 
 from deepagents import create_deep_agent
 
 from .llm import DEFAULT_MODEL_ID
 from .middleware import default_middleware
-from .subagents import ocr_subagent_dict, theme_discovery_subagent_dict
+from .subagents import (
+    ocr_subagent_dict,
+    theme_discovery_subagent_dict,
+    transcribe_subagent_dict,
+)
 from .tools import propose_themes
 
 SYSTEM_PROMPT = """You are Confitt, an agent that turns conference attendees' \
 raw artifacts into insight-first decks.
 
-PR3 workflow — when the user's message contains a JSON list of slide-photo \
-paths under CONFITT_VFS_ROOT, perform exactly these steps in order:
+Workflow — the user's message contains two JSON lists, one of slide-photo \
+paths and one of audio paths (either may be empty). Perform exactly these \
+steps in order:
 
-1. Dispatch `task("ocr-agent", "<verbatim user message>")` and await its
-   structured return (a JSON object mapping each path to its OCR result).
+1. If photo paths are non-empty: dispatch `task("ocr-agent", "<paste the
+   user message verbatim>")` and await. It returns a JSON object mapping
+   each photo path to its OCR result.
 
-2. Dispatch `task("theme-discovery-agent", "<the OCR JSON as a string>")` and
-   await. It returns a JSON object `{themes: [{claim, evidence_refs, \
-confidence}]}`.
+2. If audio paths are non-empty: dispatch `task("transcribe-agent", "<a
+   JSON array of just the audio paths>")` and await. It returns a JSON
+   object mapping each audio path to `{segments: [{t_start, t_end, text}], \
+language}`.
 
-3. Call `propose_themes(themes=[...])` with EXACTLY the themes the discovery
-   sub-agent returned. The run pauses here for the user to accept / reject /
-   edit. When it resumes, you will receive a dict:
-   `{accepted: [int], rejected: [int], edited: {int: str}}`.
+3. Dispatch `task("theme-discovery-agent", "<a JSON object combining the
+   OCR result and the transcripts: {ocr: <ocr_json>, transcripts: \
+<transcripts_json>}>")` and await. It returns
+   `{themes: [{claim, evidence_refs, confidence}]}`. `evidence_refs` may
+   reference either photo paths or audio paths.
 
-4. Reply to the user with the final themes — applying the user's edits,
+4. Call `propose_themes(themes=[...])` with EXACTLY the themes the discovery
+   sub-agent returned. The run pauses for user confirmation. When it
+   resumes, you receive `{accepted: [int], rejected: [int], edited: \
+{int: str}}`.
+
+5. Reply to the user with the final themes — applying the user's edits,
    dropping the rejected ones, keeping the accepted set in order.
 
-Do NOT summarize slide content yourself — let the user see the raw OCR.
-Do NOT skip the `propose_themes` interrupt — the user must confirm before
-the final reply."""
+Do NOT summarize slide / transcript content yourself — let the user see the
+raw extraction. Do NOT skip the `propose_themes` interrupt."""
 
+
+_SUBAGENTS: Any = [
+    ocr_subagent_dict(),
+    transcribe_subagent_dict(),
+    theme_discovery_subagent_dict(),
+]
+# SubAgent TypedDicts per deepagents README — accepted at runtime; mypy
+# complains because the public type annotation excludes dict literals.
 
 agent = create_deep_agent(
     model=DEFAULT_MODEL_ID,
     tools=[propose_themes],
-    subagents=[ocr_subagent_dict(), theme_discovery_subagent_dict()],  # type: ignore[list-item]  # SubAgent TypedDict; dict literals are the canonical form per deepagents README
+    subagents=_SUBAGENTS,
     middleware=default_middleware(),
     interrupt_on={"propose_themes": True},
     system_prompt=SYSTEM_PROMPT,

@@ -35,6 +35,7 @@ export type Artifact = {
   mime: string;
   sha256: string;
   byte_size: number;
+  source_jsonb?: Record<string, unknown> | null;
   created_at: string;
 };
 
@@ -101,7 +102,7 @@ export async function uploadArtifact(
   projectId: string,
   file: File,
   baseUrl: string = API_BASE,
-): Promise<Artifact> {
+): Promise<Artifact[]> {
   const form = new FormData();
   form.append("file", file);
   const response = await fetch(`${baseUrl}/api/projects/${projectId}/artifacts`, {
@@ -111,6 +112,23 @@ export async function uploadArtifact(
   if (!response.ok) {
     const detail = await response.text();
     throw new Error(`POST artifacts ${response.status}: ${detail}`);
+  }
+  return (await response.json()) as Artifact[];
+}
+
+export async function ingestYoutube(
+  projectId: string,
+  url: string,
+  baseUrl: string = API_BASE,
+): Promise<Artifact> {
+  const response = await fetch(`${baseUrl}/api/projects/${projectId}/ingest_youtube`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ url }),
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`POST ingest_youtube ${response.status}: ${detail}`);
   }
   return (await response.json()) as Artifact;
 }

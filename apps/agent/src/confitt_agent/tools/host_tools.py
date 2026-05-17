@@ -3,12 +3,16 @@
 PR2: `extract_text_from_image` (Claude vision OCR).
 PR3: `propose_themes` (HITL interrupt — pauses the orchestrator until the
      user accepts/edits/rejects the candidate themes).
+PR5: `transcribe_audio` (faster-whisper `distil-large-v3` on the host).
 
 Future tools (deck-export, evidence-checker, etc.) land alongside the
 sub-agents that need them.
 """
 
+import asyncio
 import base64
+import tempfile
+from pathlib import Path
 from typing import Annotated, Any
 
 from langchain_core.tools import tool
@@ -127,3 +131,68 @@ async def propose_themes(
     # output with the user's response. Kept here for documentation and
     # for the case where HITL is disabled in unit tests.
     return {"accepted": [], "rejected": [], "edited": {}}
+
+
+# ─── Transcription (Whisper) ──────────────────────────────────────────────
+
+_WHISPER_MODEL_SIZE = "distil-large-v3"
+_whisper_singleton: Any = None
+
+
+def _get_whisper() -> Any:  # noqa: ANN401  # WhisperModel type isn't importable without deferred import
+    """Lazy-load the WhisperModel singleton.
+
+    Cold-start downloads ~1.5GB from HF Hub on first call. CPU-only with
+    int8 quantization — Apple Silicon CPU achieves ~3-8x real-time.
+    """
+    global _whisper_singleton  # noqa: PLW0603
+    if _whisper_singleton is None:
+        from faster_whisper import (  # type: ignore[import-untyped]  # noqa: PLC0415
+            WhisperModel,
+        )
+
+        _whisper_singleton = WhisperModel(
+            _WHISPER_MODEL_SIZE,
+            device="cpu",
+            compute_type="int8",
+        )
+    return _whisper_singleton
+
+
+def _run_whisper_sync(wav_bytes: bytes) -> dict[str, Any]:
+    """Run faster-whisper.transcribe synchronously on a WAV byte blob."""
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+        handle.write(wav_bytes)
+        tmp_path = Path(handle.name)
+    try:
+        model = _get_whisper()
+        segments, info = model.transcribe(str(tmp_path), beam_size=5)
+        return {
+            "segments": [
+                {"t_start": float(s.start), "t_end": float(s.end), "text": s.text} for s in segments
+            ],
+            "language": info.language,
+        }
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+@tool
+async def transcribe_audio(
+    vfs_path: Annotated[str, "Path of the audio file relative to CONFITT_VFS_ROOT."],
+) -> dict[str, Any]:
+    """Read a WAV audio file from the VFS and transcribe via Whisper.
+
+    Args:
+        vfs_path: Relative path under CONFITT_VFS_ROOT, typically
+            ``dev-user/<project_id>/audio/<sha256>.wav``.
+
+    Returns:
+        Dict with keys ``segments`` (list of {t_start, t_end, text}) and
+        ``language`` (ISO-639-1 code Whisper detected).
+    """
+    settings = get_settings()
+    vfs = LocalVfsBackend(settings.vfs_root)
+    wav_bytes = vfs.read(vfs_path)
+    # faster-whisper is sync; offload to a thread so we don't block the loop.
+    return await asyncio.to_thread(_run_whisper_sync, wav_bytes)

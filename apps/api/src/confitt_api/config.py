@@ -45,6 +45,14 @@ class Settings(BaseSettings):
         default="confitt",
         description="Graph id declared in apps/agent/langgraph.json.",
     )
+    youtube_api_key: str | None = Field(
+        default=None,
+        description=(
+            "YouTube Data API v3 key (free; Google Cloud Console). "
+            "Used to enrich YouTube-sourced audio with metadata. "
+            "Audio download itself goes through yt-dlp and does not require this key."
+        ),
+    )
 
 
 @lru_cache(maxsize=1)

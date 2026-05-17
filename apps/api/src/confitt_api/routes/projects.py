@@ -18,7 +18,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
-from .. import agent_client
+from .. import agent_client, youtube
+from ..audio import extract_audio_to_wav, is_video
 from ..config import get_settings
 from ..db import SessionLocal, get_session
 from ..heic import heic_to_jpeg, is_heic
@@ -71,17 +72,71 @@ async def get_project(
 # ─── Artifact upload (multipart) ──────────────────────────────────────────
 
 
+def _write_photo(project_id: UUID, raw: bytes, ext: str, mime: str) -> Artifact:
+    sha = hashlib.sha256(raw).hexdigest()
+    rel_path = f"{_project_prefix(project_id)}/photos/{sha}{ext}"
+    _vfs().write(rel_path, raw)
+    return Artifact(
+        project_id=project_id,
+        kind="photo",
+        vfs_path=rel_path,
+        mime=mime,
+        sha256=sha,
+        byte_size=len(raw),
+    )
+
+
+def _write_video_with_audio(
+    project_id: UUID,
+    raw: bytes,
+    ext: str,
+    mime: str,
+) -> tuple[Artifact, Artifact]:
+    """Persist a video artifact AND its extracted WAV audio sibling."""
+    sha = hashlib.sha256(raw).hexdigest()
+    video_path = f"{_project_prefix(project_id)}/videos/{sha}{ext}"
+    _vfs().write(video_path, raw)
+    video_row = Artifact(
+        project_id=project_id,
+        kind="video",
+        vfs_path=video_path,
+        mime=mime,
+        sha256=sha,
+        byte_size=len(raw),
+    )
+
+    wav_bytes = extract_audio_to_wav(raw)
+    wav_sha = hashlib.sha256(wav_bytes).hexdigest()
+    wav_path = f"{_project_prefix(project_id)}/audio/{wav_sha}.wav"
+    _vfs().write(wav_path, wav_bytes)
+    audio_row = Artifact(
+        project_id=project_id,
+        kind="audio",
+        vfs_path=wav_path,
+        mime="audio/wav",
+        sha256=wav_sha,
+        byte_size=len(wav_bytes),
+        source_jsonb={"derived_from_video_sha256": sha},
+    )
+    return video_row, audio_row
+
+
 @router.post(
     "/{project_id}/artifacts",
-    response_model=ArtifactResponse,
+    response_model=list[ArtifactResponse],
     status_code=status.HTTP_201_CREATED,
 )
 async def upload_artifact(
     project_id: UUID,
     file: UploadFile,
     session: Annotated[AsyncSession, Depends(get_session)],
-) -> ArtifactResponse:
-    """Accept one multipart file upload; HEIC is converted to JPEG inline."""
+) -> list[ArtifactResponse]:
+    """Accept one multipart file upload.
+
+    Photos: HEIC is converted to JPEG. Videos: a WAV audio sibling is
+    extracted via ffmpeg so `transcribe-agent` can pick it up. Returns
+    a list so the video-with-audio case can return both rows.
+    """
     project = await session.get(Project, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="project not found")
@@ -90,30 +145,23 @@ async def upload_artifact(
     mime = file.content_type or "application/octet-stream"
     filename = file.filename or "unnamed"
 
-    # Convert HEIC → JPEG at ingest so downstream only sees JPEG.
-    if is_heic(mime, filename):
-        raw = heic_to_jpeg(raw)
-        mime = "image/jpeg"
-        ext = ".jpg"
+    rows: list[Artifact] = []
+    if is_video(mime, filename):
+        ext = Path(filename).suffix.lower() or ".mp4"
+        video_row, audio_row = _write_video_with_audio(project_id, raw, ext, mime)
+        rows.extend([video_row, audio_row])
+    elif is_heic(mime, filename):
+        rows.append(_write_photo(project_id, heic_to_jpeg(raw), ".jpg", "image/jpeg"))
     else:
         ext = Path(filename).suffix.lower() or ".bin"
+        rows.append(_write_photo(project_id, raw, ext, mime))
 
-    sha = hashlib.sha256(raw).hexdigest()
-    rel_path = f"{_project_prefix(project_id)}/photos/{sha}{ext}"
-    _vfs().write(rel_path, raw)
-
-    artifact = Artifact(
-        project_id=project_id,
-        kind="photo",
-        vfs_path=rel_path,
-        mime=mime,
-        sha256=sha,
-        byte_size=len(raw),
-    )
-    session.add(artifact)
+    for row in rows:
+        session.add(row)
     await session.commit()
-    await session.refresh(artifact)
-    return ArtifactResponse.model_validate(artifact)
+    for row in rows:
+        await session.refresh(row)
+    return [ArtifactResponse.model_validate(r) for r in rows]
 
 
 # ─── Local-path ingest (faster than drag-drop for the author's first runs) ─
@@ -149,39 +197,97 @@ async def ingest_local_path(
         raise HTTPException(status_code=400, detail=f"not a directory: {source_dir}")
 
     photo_exts = {".jpg", ".jpeg", ".png", ".heic", ".heif"}
+    video_exts = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
     created: list[Artifact] = []
-    vfs = _vfs()
     for src in sorted(source_dir.rglob("*")):
-        if not src.is_file() or src.suffix.lower() not in photo_exts:
+        if not src.is_file():
             continue
+        suffix = src.suffix.lower()
         raw = src.read_bytes()
-        mime = (
-            "image/heic" if src.suffix.lower() in {".heic", ".heif"} else f"image/{src.suffix[1:]}"
-        )
-        if is_heic(mime, src.name):
-            raw = heic_to_jpeg(raw)
-            mime = "image/jpeg"
-            ext = ".jpg"
-        else:
-            ext = src.suffix.lower()
-        sha = hashlib.sha256(raw).hexdigest()
-        rel_path = f"{_project_prefix(project_id)}/photos/{sha}{ext}"
-        vfs.write(rel_path, raw)
-        artifact = Artifact(
-            project_id=project_id,
-            kind="photo",
-            vfs_path=rel_path,
-            mime=mime,
-            sha256=sha,
-            byte_size=len(raw),
-        )
-        session.add(artifact)
-        created.append(artifact)
 
+        if suffix in photo_exts:
+            if suffix in {".heic", ".heif"}:
+                created.append(_write_photo(project_id, heic_to_jpeg(raw), ".jpg", "image/jpeg"))
+            else:
+                mime = f"image/{suffix.lstrip('.')}".replace("image/jpg", "image/jpeg")
+                created.append(_write_photo(project_id, raw, suffix, mime))
+        elif suffix in video_exts:
+            mime = f"video/{suffix.lstrip('.')}"
+            video_row, audio_row = _write_video_with_audio(project_id, raw, suffix, mime)
+            created.extend([video_row, audio_row])
+
+    for row in created:
+        session.add(row)
     await session.commit()
     for art in created:
         await session.refresh(art)
     return [ArtifactResponse.model_validate(a) for a in created]
+
+
+# ─── YouTube ingest ────────────────────────────────────────────────────────
+
+
+class IngestYoutubeRequest(BaseModel):
+    """Inbound payload for POST /api/projects/{id}/ingest_youtube."""
+
+    url: str
+
+
+@router.post(
+    "/{project_id}/ingest_youtube",
+    response_model=ArtifactResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def ingest_youtube(
+    project_id: UUID,
+    payload: IngestYoutubeRequest,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> ArtifactResponse:
+    """Download YouTube audio via yt-dlp; create an `audio` artifact.
+
+    Metadata is fetched via the official Data API when `YOUTUBE_API_KEY`
+    is set; otherwise a stub `{provider, video_id, original_url}` is recorded.
+    """
+    project = await session.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="project not found")
+
+    try:
+        video_id = youtube.extract_video_id(payload.url)
+    except youtube.YouTubeUrlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    settings = get_settings()
+    metadata = None
+    if settings.youtube_api_key:
+        metadata = await youtube.fetch_video_metadata(video_id, settings.youtube_api_key)
+    if metadata is None:
+        metadata = youtube.stub_metadata(video_id)
+
+    # Download to a temp dir, then read bytes into the VFS at a sha-keyed path.
+    import tempfile  # noqa: PLC0415  # only needed on this path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wav_path = youtube.download_audio(payload.url, Path(tmp))
+        wav_bytes = wav_path.read_bytes()
+
+    sha = hashlib.sha256(wav_bytes).hexdigest()
+    rel_path = f"{_project_prefix(project_id)}/audio/{sha}.wav"
+    _vfs().write(rel_path, wav_bytes)
+
+    artifact = Artifact(
+        project_id=project_id,
+        kind="audio",
+        vfs_path=rel_path,
+        mime="audio/wav",
+        sha256=sha,
+        byte_size=len(wav_bytes),
+        source_jsonb=metadata,
+    )
+    session.add(artifact)
+    await session.commit()
+    await session.refresh(artifact)
+    return ArtifactResponse.model_validate(artifact)
 
 
 # ─── Agent runs + SSE event stream ────────────────────────────────────────
@@ -311,18 +417,12 @@ async def stream_run_events(
                 return
 
             artifact_rows = (
-                (
-                    await session.execute(
-                        select(Artifact).where(
-                            Artifact.project_id == project_id,
-                            Artifact.kind == "photo",
-                        )
-                    )
-                )
+                (await session.execute(select(Artifact).where(Artifact.project_id == project_id)))
                 .scalars()
                 .all()
             )
-            photo_paths = [a.vfs_path for a in artifact_rows]
+            photo_paths = [a.vfs_path for a in artifact_rows if a.kind == "photo"]
+            audio_paths = [a.vfs_path for a in artifact_rows if a.kind == "audio"]
 
             run.status = "running"
             await session.commit()
@@ -332,8 +432,10 @@ async def stream_run_events(
                     {
                         "role": "user",
                         "content": (
-                            "Extract text from these slide photos and propose themes. "
-                            f"Photo paths (JSON): {json.dumps(photo_paths)}"
+                            "Extract text from these slide photos, transcribe any audio, "
+                            "and propose themes.\n"
+                            f"Photo paths (JSON): {json.dumps(photo_paths)}\n"
+                            f"Audio paths (JSON): {json.dumps(audio_paths)}"
                         ),
                     }
                 ],
