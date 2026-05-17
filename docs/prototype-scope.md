@@ -79,7 +79,7 @@ The author does **not** provide URLs or external context — the agent has to fi
 | `agent_run_transcripts` | **Written** to local Postgres in a simplified prototype subset: `(transcript_id, run_id, ts, seq, kind, source, payload_jsonb, langsmith_trace_id)`. No table partitioning; no `parent_seq` / `prompt_template_version` / `harness_profile` / cost columns yet. | Same reasoning — we want real run history from the first run for replay/eval later. The full schema (see `docs/data-posture-and-eval.md`) lands when the eval-runner needs the slicing dimensions; building it now is plumbing-tax that doesn't move the wedge question. |
 | `outcome_signals` + nightly attribution job | **Skipped** for prototype | Author is the only "user"; lagged outcomes don't exist yet. |
 | `conference_corpus` rollups | **Skipped** for prototype | Needs k≥5 users; not meaningful for one author. |
-| **LLM-judge for theme-quality** | **Real** | Calibrated against the author's rubric scores; runs after every agent run alongside the manual scoring page. Closes the loop from "subjective vibe" to "measurable, comparable." |
+| **LLM-judge for theme-quality** | **Real, but as a second opinion — not a primary metric** | Runs after every agent run alongside the manual scoring page. Its *disagreements* with the author flag rubric ambiguity (the most useful signal); its *agreement* is not the success criterion. See § Why we are not optimizing Cohen's κ. |
 | **`golden-v0` dataset** | **Built incrementally as a deliverable** | Every theme the author scores becomes a row. Target: 20 rows by end of validation phase, drawn from at least 2 distinct conferences. This is the first asset that compounds beyond the prototype. |
 | LangSmith integration | **On**, free tier | Useful for trace debugging during prototype iteration. |
 | PostHog / Sentry / OTel / Grafana | **All stubbed** | Stdout + LangSmith are sufficient observability for a one-laptop prototype. |
@@ -109,29 +109,41 @@ Three processes. Two terminals. One browser tab. That's the entire prototype run
 4. **Watch the agent work**: stream of sub-agent dispatch events in chat — OCR progress, transcription progress, external search ("found 7 recap posts about NeurIPS 2025"), theme clustering. Author makes a coffee.
 5. **Theme-confirmation interrupt**: chat shows 3–5 candidate themes with evidence references inline. Author accepts/rejects/edits.
 6. **Deck render**: agent produces `.html`; chat shows a download link; author opens it.
-7. **Score** (manual): a `/admin/score-themes/[run_id]` page presents each proposed theme (accepted or not) against the 5-dimension rubric; author scores each. Scores write to `quality_labels` with `source = 'expert:vir'`.
-8. **LLM-judge runs in the background** on the same themes; its per-dimension scores write to `quality_labels` with `source = 'llm_judge:v0'`. Side-by-side comparison view on the same page surfaces disagreements — these are the most valuable data points for refining the judge prompt.
+7. **Score** (manual): a `/admin/score-themes/[run_id]` page presents each proposed theme (accepted or not). For each, the author answers a binary **"would I actually put this in a deck I sent?"** plus a one-line **"what's missing"** if no. The 5-dimension rubric (1-5 sliders per dimension) is present as an optional diagnostic panel — it explains *why* a theme failed the would-use bar, but the bar itself is the binary. Scores write to `quality_labels` with `source = 'expert:vir'`.
+8. **LLM-judge runs in the background** on the same themes; its per-dimension scores write to `quality_labels` with `source = 'llm_judge:v0'`. Side-by-side comparison view on the same page surfaces disagreements — these flag rubric ambiguity (which dimensions the author and judge interpret differently) and are useful prompt-iteration signal. The judge's *agreement* with the author is not the success criterion. See § Why we are not optimizing Cohen's κ.
+9. **Trajectory replay**: the same page exposes a collapsible view of each sub-agent's input/output for the run. When a theme is bad, the author can see *why* — was it the OCR text? The external search returning noise? The audience framing? This is the diagnostic surface that makes prompt iteration tractable.
 
 Expected wall-clock:
 - ~5–10 min from "drop folder" to **first themes proposed** (bounded by Claude-vision OCR + external search; transcription runs async in the background and joins for refinement, not for the first proposal).
 - ~5–15 min for **transcription to complete** in parallel, after which the orchestrator emits a refined-themes update if transcripts surface new signal.
 - ~2–5 min from "themes accepted" to "deck ready."
-- ~3 min for manual scoring of 3–5 themes.
+- ~1–2 min for would-use scoring of 3–5 themes (binary + one-line reason); +~3 min if the author also fills in the optional 5-dim rubric diagnostic.
 
 ## Success / failure criteria
 
-**Per-run success**: ≥ 2 of 3 proposed themes score mean ≥ 3.5 on the author's manual rubric. Author can articulate at least one of those themes as something they would actually put in the deck.
+**Per-run success**: **at least one** of the proposed themes is one the author would actually put in a deck they sent (binary "would-use"). The author can articulate, in one sentence each, why the others fell short — that's the prompt-iteration signal.
 
 **Validation-prototype success** (the 4–6-week deliverable as a whole, not any single run): three things land together —
-1. Per-run success on **the available conference, scored against at least two distinct audience profiles for the same corpus** (e.g. "engineering leads at a mid-stage AI startup" *and* "product managers at the same company"). This tests audience-tailoring generalization while only one conference corpus is available to the author. **Revisit-trigger:** as soon as a second conference becomes accessible, re-run with the calibrated LLM-judge to confirm the agent isn't over-fit to one event.
-2. **`golden-v0` dataset is real**: ≥ 20 hand-scored theme rows in `quality_labels` from the available conference across both audience profiles, with both passing and failing examples. Rebalanced toward two conferences when conference #2 becomes available.
-3. **LLM-judge agreement**: against the 20 golden rows (5 dimensions × 20 themes = 100 ratings), the LLM-judge achieves **Cohen's κ ≥ 0.5 overall, with no single dimension below κ ≥ 0.3**. **Statistical caveat**: at n=20, κ has 95% CI ≈ ±0.2 — treat 0.5 as a directional target during prototype, not a hard threshold. Commit to growing the dataset to ≥ 50 rows before trusting κ as deploy-gate-eligible. This is what makes the eval loop self-sustaining beyond the prototype — we can score new themes without burning author hours every time.
+1. Per-run success on **the available conference, scored against at least two distinct audience profiles for the same corpus** (e.g. "engineering leads at a mid-stage AI startup" *and* "product managers at the same company"). This tests audience-tailoring generalization while only one conference corpus is available to the author. **Revisit-trigger:** as soon as a second conference becomes accessible, re-run to confirm the agent isn't over-fit to one event.
+2. **`golden-v0` dataset is real**: ≥ 20 theme rows in `quality_labels` from the available conference across both audience profiles, each carrying the binary would-use signal + the one-line "what's missing" reason + the 5-dim rubric breakdown (diagnostic, not gating). Both passing and failing examples represented. Rebalanced toward two conferences when conference #2 becomes available.
+3. **Author-stated would-use rate ≥ 50%**: across the ≥ 20 theme rows, at least half clear the "would put in a deck" bar. This is the product-validation criterion — it answers *does the prototype produce something the author actually uses?* — and it does not depend on any judge-vs-author agreement statistic.
 
-If all three land, we have proof-of-concept for both the product (themes are insightful) and the eval moat (we can measure insight at scale).
+If all three land, we have proof-of-concept that the prototype produces themes the author trusts enough to use, on two audience profiles, with diagnostic data we can iterate against.
 
-**Soft failure (interesting)**: Themes are coherent but score 2.5–3.5 — feels like good summary, not insight. Indicates the orchestration works but the prompts / theme-discovery sub-agent need iteration. Iterate, don't abandon.
+### Why we are not optimizing Cohen's κ (or any inter-rater agreement statistic)
 
-**LLM-judge soft failure**: Themes score well on the rubric but the LLM-judge cannot agree with the author (κ < 0.4). Indicates the rubric is in the author's head, not in writing — refine the rubric language and the judge prompt together.
+The original scope locked Cohen's κ ≥ 0.5 between author and LLM-judge as a success criterion. We are walking that back. Reasons:
+
+- **Standard ML metrics measure classifier-vs-ground-truth alignment.** Confitt isn't a classifier; it's a co-produced workflow. Two valid insights for the same theme can be phrased completely differently and both be excellent. There is no stable single label to agree about.
+- **κ on a 1–5 rubric treats off-by-1 the same as off-by-4** — clearly wrong for ordinal data. Quadratic weighted κ partly fixes this, but the deeper issue is the frame, not the weighting.
+- **At n=20 the 95% CI is ≈ ±0.2.** Calibrating prompts to a specific number is tuning to noise. A "true κ" of 0.45 can look like 0.65 and vice versa.
+- **What we actually want to know** is whether the tool *works in a workflow* — does the author use the deck? Does the deck get shared? Did the agent's trajectory save time? Those are the right signals, and they're behavioral, not statistical.
+
+The LLM-judge and the 5-dim rubric **stay in the system** — they're useful diagnostic data. The judge's disagreements with the author flag rubric ambiguity. The rubric breakdown tells you which dimension a failing theme dragged on. **But neither is the success criterion.** We track κ and rubric-mean as observability columns in `quality_labels`; we do not gate the prototype on them.
+
+**Soft failure (interesting)**: Author-stated would-use rate is 20–50% — themes feel like good summary, not insight. Indicates the orchestration works but the prompts / theme-discovery sub-agent need iteration. The "what's missing" free-text column points at where. Iterate, don't abandon.
+
+**LLM-judge soft failure**: The judge and the author disagree systematically on certain rubric dimensions (e.g. the judge consistently rates "non-obvious" 1 point higher than the author). This is a *diagnostic*, not a failure mode — it means the rubric language is ambiguous and refining both the rubric and the judge prompt is on the iteration roadmap. Doesn't block the would-use criterion.
 
 **Hard failure**: Themes are incoherent, contradictory, ungrounded in the evidence, or the pipeline crashes. Indicates a structural problem — sub-agent boundaries are wrong, evidence-checker isn't doing its job, or context is exploding. Re-architect before continuing.
 
@@ -173,9 +185,9 @@ These are deferred to later phases. They are not load-bearing on the insight-qua
 2. Write Alembic migration `0001_prototype.sql` with the minimum table set actually used at runtime: `projects`, `artifacts`, `agent_runs`, `interrupts`, `themes`, `decks`, `user_memories`, `quality_labels`, `agent_run_transcripts`, `decision_snapshots`, `feedback_events`. Defer the rest.
 3. Implement the orchestrator skeleton + the seven sub-agents listed in scope, each as small files calling Anthropic + the search providers.
 4. Wire the Next.js chat UI with SSE + interrupt cards + the deck preview + the scoring page.
-5. Build the LLM-judge: a single prompt that takes `(project_state, theme, evidence_refs)` and returns per-dimension scores. Calibrate against the author's first 10 scored themes; iterate the judge prompt until κ ≥ 0.6.
+5. Build the LLM-judge: a single prompt that takes `(project_state, theme, evidence_refs)` and returns per-dimension rubric scores. Treat as a second-opinion diagnostic only — the success criterion is the author's would-use rate (see § Success / failure criteria), not judge agreement. Track κ + rubric stats as observability data; do not optimize toward them.
 6. Author runs against **conference #1**. Iterate prompts + sub-agent boundaries until per-run success criterion is hit on conference #1.
 7. Author runs against **conference #2** (different field / different audience). Confirms the agent generalizes, not over-fits.
-8. Once both runs pass and `golden-v0` has ≥ 20 rows, write the LLM-judge calibration report and the first eval-runner CLI invocation. Validation-prototype success criterion satisfied.
+8. Once both runs pass and `golden-v0` has ≥ 20 rows with ≥ 50% would-use rate across both audience profiles, validation-prototype success criterion is satisfied. Write a short retro noting which "what's missing" reasons recurred — those are the priority list for the next prompt-iteration round.
 
-The expected delivery shape: **one PR per layer** (scaffolding, DB + migration, agent skeleton + sub-agents, frontend, scoring UI, LLM-judge + eval-runner) so each is reviewable in isolation. Total: ~6–8 PRs to get from empty repo to validation-prototype success.
+The expected delivery shape: **one PR per layer** (scaffolding, DB + migration, agent skeleton + sub-agents, frontend, scoring page + trajectory replay + run-comparison) so each is reviewable in isolation. Total: ~6–8 PRs to get from empty repo to validation-prototype success.
