@@ -65,6 +65,18 @@ TOOL_REGISTRY: dict[str, ToolDescriptor] = {
         sub_agent_whitelist=frozenset({"transcribe-agent"}),
         network=False,  # faster-whisper runs locally on CPU; no API call
     ),
+    "web_search": ToolDescriptor(
+        name="web_search",
+        effect=EffectClass.READ,
+        sub_agent_whitelist=frozenset({"external-search-agent"}),
+        network=True,
+    ),
+    "fetch_url": ToolDescriptor(
+        name="fetch_url",
+        effect=EffectClass.READ,
+        sub_agent_whitelist=frozenset({"external-search-agent"}),
+        network=True,
+    ),
 }
 
 

@@ -32,6 +32,15 @@ class Settings(BaseSettings):
     langsmith_tracing: bool = Field(default=False)
     langsmith_project: str = Field(default="confitt-dev")
 
+    tavily_api_key: str = Field(default="", description="Tavily lateral search.")
+    exa_api_key: str = Field(default="", description="Exa semantic adjacency search.")
+    jina_api_key: str = Field(default="", description="Jina Reader URL → markdown.")
+
+    # Per-run search budgets (per docs/prototype-scope.md).
+    search_budget_tavily: int = Field(default=15)
+    search_budget_exa: int = Field(default=8)
+    search_budget_jina: int = Field(default=30)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

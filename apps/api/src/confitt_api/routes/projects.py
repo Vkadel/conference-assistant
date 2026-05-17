@@ -416,6 +416,11 @@ async def stream_run_events(
                 yield {"event": "error", "data": json.dumps({"detail": "run not found"})}
                 return
 
+            project = await session.get(Project, project_id)
+            if project is None:
+                yield {"event": "error", "data": json.dumps({"detail": "project not found"})}
+                return
+
             artifact_rows = (
                 (await session.execute(select(Artifact).where(Artifact.project_id == project_id)))
                 .scalars()
@@ -427,15 +432,21 @@ async def stream_run_events(
             run.status = "running"
             await session.commit()
 
+            project_meta = {
+                "name": project.name,
+                "year": project.year,
+                "audience_profile": project.audience_profile,
+            }
             input_payload = {
                 "messages": [
                     {
                         "role": "user",
                         "content": (
-                            "Extract text from these slide photos, transcribe any audio, "
-                            "and propose themes.\n"
-                            f"Photo paths (JSON): {json.dumps(photo_paths)}\n"
-                            f"Audio paths (JSON): {json.dumps(audio_paths)}"
+                            "Extract text from slides, transcribe audio, find external "
+                            "coverage, and propose themes.\n"
+                            f"project (JSON): {json.dumps(project_meta)}\n"
+                            f"photo_paths (JSON): {json.dumps(photo_paths)}\n"
+                            f"audio_paths (JSON): {json.dumps(audio_paths)}"
                         ),
                     }
                 ],
