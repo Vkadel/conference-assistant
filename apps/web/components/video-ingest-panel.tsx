@@ -105,7 +105,7 @@ export function VideoIngestPanel({ projectId }: { projectId: string }) {
       {artifacts.length > 0 && (
         <div>
           <div className="mb-2 text-[10px] uppercase tracking-wider text-zinc-500">
-            {artifacts.length} ingested
+            {artifacts.length} loaded
           </div>
           <ul className="space-y-2">
             {artifacts.map((a) => (
