@@ -163,6 +163,36 @@ class Interrupt(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class QualityLabel(Base):
+    """One expert or LLM-judge label on one theme of one run.
+
+    Primary signal is `would_use` (binary). `rubric_jsonb` is optional
+    diagnostic data. See `docs/prototype-scope.md` § "Why we are not
+    optimizing Cohen's κ".
+    """
+
+    __tablename__ = "quality_labels"
+
+    id: Mapped[UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid4)
+    run_id: Mapped[UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("agent_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    theme_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    theme_claim: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(String(64), nullable=False)  # expert:vir | llm_judge:v0
+    would_use: Mapped[bool | None] = mapped_column(nullable=True)
+    whats_missing: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rubric_jsonb: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+
 class Theme(Base):
     """A candidate (or accepted) theme produced by `theme-discovery-agent`.
 

@@ -178,3 +178,91 @@ export function runDeckUrl(
   const base = `${baseUrl}/api/projects/${projectId}/runs/${runId}/deck`;
   return options.download ? `${base}?download=true` : base;
 }
+
+// ─── Admin scoring (PR9) ──────────────────────────────────────────────────
+
+export type RubricScores = {
+  non_obvious: number;
+  synthesizing: number;
+  specific: number;
+  audience_relevant: number;
+  actionable: number;
+};
+
+export type QualityLabel = {
+  id: string;
+  run_id: string;
+  theme_index: number;
+  theme_claim: string;
+  source: string; // "expert:vir" | "llm_judge:v0"
+  would_use: boolean | null;
+  whats_missing: string | null;
+  rubric_jsonb: Partial<RubricScores> | null;
+  created_at: string;
+};
+
+export type ThemeForScoring = {
+  index: number;
+  claim: string;
+  evidence_refs: string[];
+  confidence: number | null;
+};
+
+export type ScoreData = {
+  run_id: string;
+  project_id: string;
+  audience_profile: string;
+  themes: ThemeForScoring[];
+  labels: QualityLabel[];
+};
+
+export type TrajectoryEvent = {
+  seq: number;
+  ts: string;
+  kind: string;
+  source: string;
+  summary: string;
+  payload_jsonb: Record<string, unknown>;
+};
+
+export type LabelSubmit = {
+  theme_index: number;
+  would_use: boolean;
+  whats_missing?: string | null;
+  rubric?: RubricScores | null;
+};
+
+export async function getScoreData(runId: string, baseUrl: string = API_BASE): Promise<ScoreData> {
+  const r = await fetch(`${baseUrl}/api/admin/runs/${runId}/score-data`);
+  if (!r.ok) throw new Error(`GET score-data ${r.status}: ${await r.text()}`);
+  return (await r.json()) as ScoreData;
+}
+
+export async function submitLabel(
+  runId: string,
+  payload: LabelSubmit,
+  baseUrl: string = API_BASE,
+): Promise<QualityLabel> {
+  const r = await fetch(`${baseUrl}/api/admin/runs/${runId}/labels`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!r.ok) throw new Error(`POST label ${r.status}: ${await r.text()}`);
+  return (await r.json()) as QualityLabel;
+}
+
+export async function runJudge(runId: string, baseUrl: string = API_BASE): Promise<QualityLabel[]> {
+  const r = await fetch(`${baseUrl}/api/admin/runs/${runId}/judge`, { method: "POST" });
+  if (!r.ok) throw new Error(`POST judge ${r.status}: ${await r.text()}`);
+  return (await r.json()) as QualityLabel[];
+}
+
+export async function getTrajectory(
+  runId: string,
+  baseUrl: string = API_BASE,
+): Promise<TrajectoryEvent[]> {
+  const r = await fetch(`${baseUrl}/api/admin/runs/${runId}/trajectory`);
+  if (!r.ok) throw new Error(`GET trajectory ${r.status}: ${await r.text()}`);
+  return (await r.json()) as TrajectoryEvent[];
+}
