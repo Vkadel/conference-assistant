@@ -22,7 +22,17 @@ class Settings(BaseSettings):
 
     anthropic_api_key: str = Field(
         default="",
-        description="Anthropic API key. Required at LLM invocation time, not import time.",
+        description="Anthropic API key — primary LLM provider.",
+    )
+    openai_api_key: str = Field(
+        default="",
+        description="OpenAI API key — used by ModelFallbackMiddleware (1st fallback).",
+    )
+    google_api_key: str = Field(
+        default="",
+        description="Google AI API key — used by ModelFallbackMiddleware (2nd fallback). "
+        "This is the consumer-tier `langchain-google-genai` key, not a Vertex AI "
+        "service account.",
     )
     vfs_root: str = Field(
         default="./vfs",
