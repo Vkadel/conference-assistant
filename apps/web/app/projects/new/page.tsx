@@ -87,7 +87,7 @@ function Field(props: {
         required={props.required}
         placeholder={props.placeholder}
         defaultValue={props.defaultValue}
-        className="mt-1 block w-full rounded border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+        className="mt-1 block w-full rounded border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none [color-scheme:dark]"
       />
     </label>
   );
