@@ -3,15 +3,24 @@
 Marked `integration`; skipped in default `pytest` runs.
 """
 
+from collections.abc import AsyncIterator
 from datetime import date
 from uuid import uuid4
 
 import pytest
-from confitt_api.db import SessionLocal
+from confitt_api.db import SessionLocal, engine
 from confitt_api.models import Project
 from sqlalchemy import select
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+async def _fresh_engine_per_test() -> AsyncIterator[None]:
+    """Same loop-attached-pool guard as in `test_runs_end_to_end.py`."""
+    await engine.dispose()
+    yield
+    await engine.dispose()
 
 
 async def test_project_roundtrip() -> None:
