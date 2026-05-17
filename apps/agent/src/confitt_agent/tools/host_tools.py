@@ -1,6 +1,7 @@
 """Host-side tools the agent calls.
 
-PR2: `extract_text_from_image` (Claude vision OCR).
+PR2: `extract_text_from_image` (Claude vision — multimodal slide analysis:
+     text + layout + visual summary + chart/diagram structure + emphasis).
 PR3: `propose_themes` (HITL interrupt — pauses the orchestrator until the
      user accepts/edits/rejects the candidate themes).
 PR5: `transcribe_audio` (faster-whisper `distil-large-v3` on the host).
@@ -46,8 +47,38 @@ from .capability_gate import (
 )
 
 
-class SlideOcrResult(BaseModel):
-    """Structured slide-OCR output from Claude vision."""
+class ChartOrDiagram(BaseModel):
+    """Structured reading of a chart / diagram on the slide, if present."""
+
+    kind: str = Field(
+        description=(
+            "One of: bar_chart, line_chart, pie_chart, scatter, flow_diagram, "
+            "architecture, comparison_matrix, screenshot, photo, other."
+        ),
+    )
+    description: str = Field(
+        description=(
+            "1-3 sentence natural-language reading of what the visual conveys "
+            "(trend, structure, relationship). Stay faithful — do not invent."
+        ),
+    )
+    key_data_points: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Specific readings the visual makes legible, e.g. "
+            "'line crosses 50%% around 2024' or "
+            "'box A feeds box B with arrow labeled retry'. Empty if none."
+        ),
+    )
+
+
+class SlideAnalysis(BaseModel):
+    """Multimodal slide analysis: text + visual structure from Claude vision.
+
+    Replaces the prior text-only `SlideOcrResult` so theme-discovery sees
+    diagrams, charts, layout, and emphasis — not just bullets. See PR for
+    `feat/multimodal-slide-analysis` for rationale.
+    """
 
     raw_text: str = Field(description="Full text content of the slide, in reading order.")
     slide_title: str | None = Field(
@@ -58,6 +89,33 @@ class SlideOcrResult(BaseModel):
         default_factory=list,
         description="Top-level bullet points / list items as separate strings.",
     )
+    layout: str = Field(
+        description=(
+            "One of: single_column_text, two_column, diagram_centric, "
+            "chart_centric, title_only, photo_with_overlay, mixed."
+        ),
+    )
+    visual_summary: str = Field(
+        description=(
+            "1-3 sentence description of what the slide visually shows BEYOND "
+            "its text (diagrams, charts, photos, layout signals). If the slide "
+            "is text-only, say so in one short sentence."
+        ),
+    )
+    chart_or_diagram: ChartOrDiagram | None = Field(
+        default=None,
+        description=(
+            "Structured reading when the slide centers on a chart, diagram, or "
+            "screenshot. Null for text-only slides."
+        ),
+    )
+    emphasis: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Text the author visibly emphasized (red, bold, larger, "
+            "highlighted, boxed). Empty if no emphasis is visible."
+        ),
+    )
     confidence_low_high: bool = Field(
         description=(
             "True if the model has high confidence in the extraction; False if "
@@ -66,14 +124,31 @@ class SlideOcrResult(BaseModel):
     )
 
 
-_OCR_PROMPT = (
-    "Extract the text content from this conference slide. Return:\n"
-    "- raw_text: the slide's full text in reading order\n"
-    "- slide_title: the title if visually distinct, else null\n"
-    "- bullets: each top-level bullet as a separate string\n"
-    "- confidence_low_high: true if confident, false if blurry / hard to read\n"
-    "Stay faithful to what's on the slide — do not summarize, paraphrase, "
-    "or invent content."
+_SLIDE_PROMPT = (
+    "Analyze this conference slide. Return both its TEXT and its VISUAL "
+    "content — diagrams, charts, layout, and emphasis often carry the "
+    "insight, not just the bullet points.\n\n"
+    "Fields:\n"
+    "- raw_text: full text in reading order, verbatim\n"
+    "- slide_title: title if visually distinct, else null\n"
+    "- bullets: top-level bullets as separate strings\n"
+    "- layout: choose one of single_column_text, two_column, diagram_centric, "
+    "chart_centric, title_only, photo_with_overlay, mixed\n"
+    "- visual_summary: 1-3 sentences describing what the slide SHOWS beyond "
+    "the text. If text-only, say so in one short sentence.\n"
+    "- chart_or_diagram: null UNLESS the slide centers on a chart, diagram, "
+    "screenshot, or photo. When present, fill kind / description / "
+    "key_data_points with specific readings (numbers, trends, labeled arrows).\n"
+    "- emphasis: list any text the author visibly highlighted (red, bold, "
+    "larger font, boxed, underlined). Empty list if none.\n"
+    "- confidence_low_high: true if confident, false if blurry or hard to read\n\n"
+    "Rules:\n"
+    "- Stay faithful — do not invent details, numbers, or relationships "
+    "that aren't visible.\n"
+    "- For charts, prefer specific readings ('curve crosses 50%% around 2024') "
+    "over vague ones ('upward trend').\n"
+    "- For diagrams, describe the relationships (arrows, hierarchy, "
+    "feedback loops) — not just the boxes."
 )
 
 
@@ -81,15 +156,19 @@ _OCR_PROMPT = (
 async def extract_text_from_image(
     vfs_path: Annotated[str, "Path of the slide image relative to CONFITT_VFS_ROOT."],
 ) -> dict[str, Any]:
-    """Read a slide image from the VFS and extract its text via Claude vision.
+    """Read a slide image from the VFS and analyze it via Claude vision.
+
+    Returns text AND visual content (layout, diagrams, charts, emphasis) so
+    downstream theme-discovery has signal about *what the slide shows* — not
+    only the words on it. Tool name kept for compatibility with the router.
 
     Args:
         vfs_path: Relative path under CONFITT_VFS_ROOT, e.g.
             ``dev-user/<project_id>/photos/<sha256>.jpg``.
 
     Returns:
-        Dict matching `SlideOcrResult`: raw_text, slide_title, bullets,
-        confidence_low_high.
+        Dict matching `SlideAnalysis`: raw_text, slide_title, bullets, layout,
+        visual_summary, chart_or_diagram, emphasis, confidence_low_high.
     """
     settings = get_settings()
     vfs = LocalVfsBackend(settings.vfs_root)
@@ -99,7 +178,7 @@ async def extract_text_from_image(
     b64 = base64.standard_b64encode(image_bytes).decode("ascii")
 
     provider = get_provider()
-    llm = provider.build_chat_model().with_structured_output(SlideOcrResult)
+    llm = provider.build_chat_model().with_structured_output(SlideAnalysis)
     message = {
         "role": "user",
         "content": [
@@ -111,13 +190,13 @@ async def extract_text_from_image(
                     "data": b64,
                 },
             },
-            {"type": "text", "text": _OCR_PROMPT},
+            {"type": "text", "text": _SLIDE_PROMPT},
         ],
     }
     raw = await llm.ainvoke([message])
-    # `with_structured_output(SlideOcrResult)` returns a `SlideOcrResult` at
+    # `with_structured_output(SlideAnalysis)` returns a `SlideAnalysis` at
     # runtime but the typed signature is `dict | BaseModel`; coerce explicitly.
-    result = raw if isinstance(raw, SlideOcrResult) else SlideOcrResult.model_validate(raw)
+    result = raw if isinstance(raw, SlideAnalysis) else SlideAnalysis.model_validate(raw)
     return result.model_dump()
 
 

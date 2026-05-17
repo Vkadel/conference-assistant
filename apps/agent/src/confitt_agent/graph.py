@@ -47,7 +47,11 @@ Perform these steps in order. Do not skip any.
 
 1. If photo_paths is non-empty: dispatch `task("ocr-agent",
    "<user message verbatim>")` and await. Returns
-   `{<path>: {raw_text, slide_title?, bullets[], confidence_low_high}}`.
+   `{<path>: {raw_text, slide_title?, bullets[], layout, visual_summary, \
+chart_or_diagram?, emphasis[], confidence_low_high}}`. The fields
+   `visual_summary`, `chart_or_diagram`, and `emphasis` carry signal
+   about what each slide SHOWS, not only what it says — pass the whole
+   record through to theme-discovery.
 
 2. If audio_paths is non-empty: dispatch `task("transcribe-agent",
    "<JSON array of audio paths>")` and await. Returns
