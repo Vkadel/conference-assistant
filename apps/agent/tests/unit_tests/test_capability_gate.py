@@ -24,7 +24,7 @@ def test_is_gated_for_network_tools() -> None:
 
 
 def test_is_gated_false_for_local_tools() -> None:
-    assert is_gated("extract_text_from_image") is False
+    assert is_gated("analyze_image") is False
     assert is_gated("transcribe_audio") is False
     assert is_gated("propose_themes") is False
 

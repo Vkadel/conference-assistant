@@ -3,7 +3,7 @@
 End-to-end workflow (post-PR8b):
 
     user message (project + photo paths + audio paths)
-      → task(ocr-agent)            (PR2)
+      → task(extraction-agent)     (PR2; was ocr-agent)
       → task(transcribe-agent)     (PR5)
       → task(external-search-agent) (PR6)
       → task(theme-discovery-agent, combined)  (PR3)
@@ -28,8 +28,8 @@ from .subagents import (
     deck_composer_subagent_dict,
     evidence_checker_subagent_dict,
     external_search_subagent_dict,
+    extraction_subagent_dict,
     insight_synthesizer_subagent_dict,
-    ocr_subagent_dict,
     theme_discovery_subagent_dict,
     transcribe_subagent_dict,
 )
@@ -45,7 +45,7 @@ The user's message contains three pieces of input:
 
 Perform these steps in order. Do not skip any.
 
-1. If photo_paths is non-empty: dispatch `task("ocr-agent",
+1. If photo_paths is non-empty: dispatch `task("extraction-agent",
    "<user message verbatim>")` and await. Returns
    `{<path>: {raw_text, slide_title?, bullets[], layout, visual_summary, \
 chart_or_diagram?, emphasis[], confidence_low_high}}`. The fields
@@ -107,7 +107,7 @@ see the raw extraction. Do NOT skip the `propose_themes` interrupt."""
 
 
 _SUBAGENTS: Any = [
-    ocr_subagent_dict(),
+    extraction_subagent_dict(),
     transcribe_subagent_dict(),
     external_search_subagent_dict(),
     theme_discovery_subagent_dict(),

@@ -46,10 +46,10 @@ class ToolDescriptor:
 # (and to future sub-agent tool whitelists) must have a row here.
 
 TOOL_REGISTRY: dict[str, ToolDescriptor] = {
-    "extract_text_from_image": ToolDescriptor(
-        name="extract_text_from_image",
+    "analyze_image": ToolDescriptor(
+        name="analyze_image",
         effect=EffectClass.READ,
-        sub_agent_whitelist=frozenset({"ocr-agent"}),
+        sub_agent_whitelist=frozenset({"extraction-agent"}),
         network=True,  # calls Anthropic
     ),
     "propose_themes": ToolDescriptor(
