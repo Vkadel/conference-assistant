@@ -6,6 +6,7 @@ import { use, useEffect, useState, type ReactNode } from "react";
 
 import { ArtifactUploader } from "../../../components/artifact-uploader";
 import { ImageCarouselPanel } from "../../../components/image-carousel-panel";
+import { VideoIngestPanel } from "../../../components/video-ingest-panel";
 import { createRun, getProject, type Project } from "../../../lib/api";
 
 export default function ProjectPage({ params }: { params: Promise<{ id: string }> }) {
@@ -60,8 +61,19 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
             </div>
           </section>
 
+          <section className="mt-8">
+            <h2 className="text-xs uppercase tracking-wider text-zinc-500">2. Add public videos</h2>
+            <p className="mt-2 text-sm text-zinc-400">
+              Paste a YouTube URL to download the talk audio for transcription. Add as many as you
+              want — each becomes a transcribable audio artifact alongside your photos.
+            </p>
+            <div className="mt-3">
+              <VideoIngestPanel projectId={id} />
+            </div>
+          </section>
+
           <section className="mt-10">
-            <h2 className="text-xs uppercase tracking-wider text-zinc-500">2. Start extraction</h2>
+            <h2 className="text-xs uppercase tracking-wider text-zinc-500">3. Start extraction</h2>
             <p className="mt-2 text-sm text-zinc-400">
               The agent analyzes each image (text + visual content). Results appear in the carousel
               below as they complete — edit notes or redo any image with a hint, then proceed to
@@ -82,7 +94,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           </section>
 
           <section className="mt-10">
-            <h2 className="text-xs uppercase tracking-wider text-zinc-500">3. Images</h2>
+            <h2 className="text-xs uppercase tracking-wider text-zinc-500">4. Images</h2>
             <p className="mt-2 text-sm text-zinc-400">
               Thumbnails appear as soon as upload completes. Each card shows the structured analysis
               once extraction finishes. Use 🗑 to remove an image uploaded by mistake, ✏️ to edit an

@@ -43,7 +43,10 @@ export function ImageCarouselPanel({ projectId }: { projectId: string }) {
         listArtifacts(projectId),
         listImageAnalyses(projectId),
       ]);
-      setArtifacts(arts);
+      // Only image-kind artifacts belong in the image gallery. Audio /
+      // video artifacts (YouTube ingests, uploaded audio) appear in the
+      // VideoIngestPanel.
+      setArtifacts(arts.filter((a) => a.kind === "photo"));
       setAnalyses(anns);
       setLoadState("ok");
     } catch {
