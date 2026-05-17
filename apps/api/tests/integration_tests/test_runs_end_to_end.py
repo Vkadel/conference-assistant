@@ -13,6 +13,7 @@ from __future__ import annotations
 import io
 from collections.abc import AsyncIterator
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -32,7 +33,8 @@ def _png_bytes(text: str) -> bytes:
 
 
 async def _fake_create_thread() -> str:
-    return "test-thread-abc"
+    """Return a fresh thread id per call — `agent_runs.langgraph_thread_id` is UNIQUE."""
+    return f"test-thread-{uuid4()}"
 
 
 async def _fake_stream_run(
@@ -53,6 +55,22 @@ def _mock_agent_client(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(agent_client, "create_thread", _fake_create_thread)
     monkeypatch.setattr(agent_client, "stream_run", _fake_stream_run)
+
+
+@pytest.fixture(autouse=True)
+async def _fresh_engine_per_test() -> AsyncIterator[None]:
+    """Dispose the global async engine before+after each test.
+
+    pytest-asyncio runs each test in its own event loop (function-scoped).
+    The module-level `engine`'s connection pool gets pinned to whichever
+    loop touches it first, so the second test sees `attached to a different
+    loop`. Disposing forces a fresh pool that binds to the current loop.
+    """
+    from confitt_api.db import engine  # noqa: PLC0415
+
+    await engine.dispose()
+    yield
+    await engine.dispose()
 
 
 async def test_full_happy_path() -> None:
