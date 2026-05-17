@@ -135,6 +135,33 @@ class AgentRunTranscript(Base):
     run: Mapped[AgentRun] = relationship(back_populates="transcripts")
 
 
+class Interrupt(Base):
+    """A HITL pause emitted by the agent (theme confirmation, etc.).
+
+    `prompt_jsonb` is what the agent showed the user; `response_jsonb` is
+    the user's reply (NULL until the run is resumed via POST /resume).
+    """
+
+    __tablename__ = "interrupts"
+
+    id: Mapped[UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid4)
+    run_id: Mapped[UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("agent_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    prompt_jsonb: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    response_jsonb: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Theme(Base):
     """A candidate (or accepted) theme produced by `theme-discovery-agent`.
 

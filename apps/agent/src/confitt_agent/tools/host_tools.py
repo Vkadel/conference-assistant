@@ -1,8 +1,8 @@
 """Host-side tools the agent calls.
 
-PR2 ships one tool: `extract_text_from_image`. It reads an image from
-the VFS, base64-encodes it, and calls Claude vision via the
-`AnthropicProvider`. Returns a structured slide-OCR result.
+PR2: `extract_text_from_image` (Claude vision OCR).
+PR3: `propose_themes` (HITL interrupt — pauses the orchestrator until the
+     user accepts/edits/rejects the candidate themes).
 
 Future tools (deck-export, evidence-checker, etc.) land alongside the
 sub-agents that need them.
@@ -92,3 +92,38 @@ async def extract_text_from_image(
     # runtime but the typed signature is `dict | BaseModel`; coerce explicitly.
     result = raw if isinstance(raw, SlideOcrResult) else SlideOcrResult.model_validate(raw)
     return result.model_dump()
+
+
+class ThemeCandidate(BaseModel):
+    """One candidate theme passed into `propose_themes`."""
+
+    claim: str = Field(description="Single declarative sentence stating the theme.")
+    evidence_refs: list[str] = Field(
+        default_factory=list,
+        description="VFS paths of slides that support this theme.",
+    )
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+@tool
+async def propose_themes(
+    themes: Annotated[list[ThemeCandidate], "Candidate themes to confirm with the user."],
+) -> dict[str, Any]:
+    """Pause and ask the user to accept, reject, or edit the candidate themes.
+
+    The orchestrator should call this AFTER `theme-discovery-agent` returns
+    its candidates. The agent loop pauses here (HITL via `interrupt_on=`
+    in graph.py); when the user resumes via POST /api/.../resume the
+    body of this function is replaced by the user's structured response.
+
+    Args:
+        themes: 3-5 candidate themes from `theme-discovery-agent`.
+
+    Returns:
+        `{accepted: [int], rejected: [int], edited: {int: str}}` — indices
+        into the `themes` argument.
+    """
+    # Body never executes — HITL middleware intercepts and replaces the
+    # output with the user's response. Kept here for documentation and
+    # for the case where HITL is disabled in unit tests.
+    return {"accepted": [], "rejected": [], "edited": {}}
