@@ -65,6 +65,8 @@ ignore = [
     "D100", "D104",     # missing module / package docstring — too noisy for app code
     "PLR0913",          # too many args — FastAPI handlers naturally have many
     "S101",             # assert used — fine in tests
+    "TID252",           # parent-module relative imports are fine within a package
+    "UP042",            # `class Foo(str, Enum)` vs StrEnum — either is fine
 ]
 
 [tool.ruff.lint.per-file-ignores]
@@ -93,9 +95,12 @@ disallow_untyped_defs = false
 disallow_incomplete_defs = false
 
 # ─── pytest ───────────────────────────────────────────────────────────────
+# Each app owns its own pytest invocation (via apps/<name>/Makefile) so
+# duplicate `tests.unit_tests.*` package names across apps don't collide.
+# These settings are inherited by per-app runs since the workspace root's
+# pyproject.toml is the nearest one above each apps/<name>/ directory.
 [tool.pytest.ini_options]
 asyncio_mode = "auto"            # AGENTS.md: do NOT add @pytest.mark.asyncio
-testpaths = ["apps/api/tests", "apps/agent/tests"]
 python_files = ["test_*.py"]
 markers = [
     "integration: requires a running Postgres (skipped in unit-only runs)",

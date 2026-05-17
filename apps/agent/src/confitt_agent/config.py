@@ -1,0 +1,39 @@
+"""Runtime configuration for the agent.
+
+All env-var access funnels through this module — no `os.environ` reads
+elsewhere. See AGENTS.md § "Code style".
+"""
+
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Process-wide settings sourced from env + `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    anthropic_api_key: str = Field(
+        default="",
+        description="Anthropic API key. Required at LLM invocation time, not import time.",
+    )
+    vfs_root: str = Field(
+        default="./vfs",
+        alias="CONFITT_VFS_ROOT",
+        description="Local VFS root, must match apps/api's CONFITT_VFS_ROOT.",
+    )
+    langsmith_tracing: bool = Field(default=False)
+    langsmith_project: str = Field(default="confitt-dev")
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return the process-wide `Settings` singleton."""
+    return Settings()
