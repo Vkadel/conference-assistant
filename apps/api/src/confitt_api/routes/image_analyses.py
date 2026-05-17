@@ -55,6 +55,31 @@ async def _next_attempt_number(session: AsyncSession, artifact_id: UUID) -> int:
     return (max(rows, default=0) or 0) + 1
 
 
+async def _resolve_artifact_id(
+    session: AsyncSession, project_id: UUID, payload: ImageAnalysisCreateRequest
+) -> UUID:
+    """Resolve artifact_id from the payload — prefer explicit, fall back to vfs_path."""
+    if payload.artifact_id is not None:
+        await _require_artifact(session, project_id, payload.artifact_id)
+        return payload.artifact_id
+    if payload.vfs_path:
+        stmt = select(Artifact).where(
+            Artifact.project_id == project_id,
+            Artifact.vfs_path == payload.vfs_path,
+        )
+        artifact = (await session.execute(stmt)).scalar_one_or_none()
+        if artifact is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                detail=f"no artifact with vfs_path={payload.vfs_path!r} in project {project_id}",
+            )
+        return artifact.id
+    raise HTTPException(
+        status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="must supply either artifact_id or vfs_path",
+    )
+
+
 @router.post(
     "/{project_id}/image_analyses",
     response_model=ImageAnalysisResponse,
@@ -71,12 +96,12 @@ async def create_image_analysis(
     "current" analysis is always the row with `superseded_by IS NULL`.
     """
     await _require_project(session, project_id)
-    await _require_artifact(session, project_id, payload.artifact_id)
+    artifact_id = await _resolve_artifact_id(session, project_id, payload)
 
-    attempt = await _next_attempt_number(session, payload.artifact_id)
+    attempt = await _next_attempt_number(session, artifact_id)
     new_row = ImageAnalysis(
         project_id=project_id,
-        artifact_id=payload.artifact_id,
+        artifact_id=artifact_id,
         run_id=payload.run_id,
         attempt_number=attempt,
         raw_text=payload.raw_text,
@@ -96,7 +121,7 @@ async def create_image_analysis(
     await session.execute(
         update(ImageAnalysis)
         .where(
-            ImageAnalysis.artifact_id == payload.artifact_id,
+            ImageAnalysis.artifact_id == artifact_id,
             ImageAnalysis.id != new_row.id,
             ImageAnalysis.superseded_by.is_(None),
         )

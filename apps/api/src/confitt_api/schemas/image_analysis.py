@@ -40,12 +40,13 @@ class ImageAnalysisResponse(BaseModel):
 class ImageAnalysisCreateRequest(BaseModel):
     """Agent-side POST body when persisting an analyze_image result.
 
-    The agent supplies the artifact_id (resolved from its VFS path) plus
-    every field from the Pydantic `ImageAnalysis` shape it returned. The
-    API resolves run_id from the active extraction run if any.
+    Provide either `artifact_id` (when the caller already knows it) or
+    `vfs_path` (the API resolves it to artifact_id within the project).
+    Run_id ties the row to an active agent run when present.
     """
 
-    artifact_id: UUID
+    artifact_id: UUID | None = None
+    vfs_path: str | None = None
     run_id: UUID | None = None
     raw_text: str
     slide_title: str | None = None

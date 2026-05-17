@@ -28,6 +28,7 @@ from typing import Annotated, Any
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
+from ..api_client import persist_image_analysis, project_id_from_vfs_path
 from ..config import get_settings
 from ..llm import get_provider
 from ..search import (
@@ -218,7 +219,42 @@ async def analyze_image(
     # `with_structured_output(ImageAnalysis)` returns a `ImageAnalysis` at
     # runtime but the typed signature is `dict | BaseModel`; coerce explicitly.
     result = raw if isinstance(raw, ImageAnalysis) else ImageAnalysis.model_validate(raw)
-    return result.model_dump()
+    analysis_dict = result.model_dump()
+
+    # Persist to the API so the carousel UI can render this image's analysis
+    # as it lands. Project id is encoded in the VFS path. Persistence
+    # failures are non-fatal — the analysis is still returned to the
+    # calling sub-agent so the agent run can complete.
+    project_id = project_id_from_vfs_path(vfs_path)
+    persisted: dict[str, Any] | None = None
+    if project_id:
+        persisted = await persist_image_analysis(
+            project_id,
+            vfs_path,
+            analysis_dict,
+            user_correction_hint=hint,
+        )
+
+    # Emit a custom stream event so the UI knows a new analysis is ready
+    # without polling. Best-effort: stream writer is only available inside
+    # a langgraph run context.
+    try:
+        from langgraph.config import get_stream_writer  # noqa: PLC0415
+
+        writer = get_stream_writer()
+        writer(
+            {
+                "kind": "image_analysis_ready",
+                "vfs_path": vfs_path,
+                "project_id": project_id,
+                "analysis_id": (persisted or {}).get("id"),
+            }
+        )
+    except (ImportError, RuntimeError, LookupError):
+        # Outside a langgraph run (eg. unit tests) — no writer available.
+        pass
+
+    return analysis_dict
 
 
 class ThemeCandidate(BaseModel):
