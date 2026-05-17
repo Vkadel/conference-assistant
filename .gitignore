@@ -123,3 +123,5 @@ pids/
 # ─── Claude Code local state ───────────────────────────────────────────────
 # Per-user local settings; the committed sibling `.claude/settings.json` is fine.
 .claude/settings.local.json
+.claude/scheduled_tasks.lock
+.claude/projects/
