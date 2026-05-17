@@ -125,3 +125,8 @@ pids/
 .claude/settings.local.json
 .claude/scheduled_tasks.lock
 .claude/projects/
+
+# Playwright output
+apps/web/e2e/playwright-report/
+apps/web/test-results/
+apps/web/playwright-report/

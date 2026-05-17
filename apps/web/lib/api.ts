@@ -279,6 +279,18 @@ export async function redoImageAnalysis(
   return (await r.json()) as ImageAnalysis;
 }
 
+export async function analyzeArtifact(
+  projectId: string,
+  artifactId: string,
+  baseUrl: string = API_BASE,
+): Promise<ImageAnalysis> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/artifacts/${artifactId}/analyze`, {
+    method: "POST",
+  });
+  if (!r.ok) throw new Error(`POST analyze ${r.status}: ${await r.text()}`);
+  return (await r.json()) as ImageAnalysis;
+}
+
 export function artifactContentUrl(
   projectId: string,
   artifactId: string,

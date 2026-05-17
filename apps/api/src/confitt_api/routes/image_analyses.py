@@ -218,6 +218,61 @@ async def edit_image_analysis(
 
 
 @router.post(
+    "/{project_id}/artifacts/{artifact_id}/analyze",
+    response_model=ImageAnalysisResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def analyze_artifact(
+    project_id: UUID,
+    artifact_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> ImageAnalysisResponse:
+    """Run Claude vision on an artifact and persist the result.
+
+    Synchronous, single-image extraction trigger — same code path as /redo
+    but doesn't require a prior analysis row. Useful for E2E tests and
+    for one-off "analyze just this image" UI affordances that don't want
+    to invoke the full agent run.
+    """
+    await _require_project(session, project_id)
+    artifact = await _require_artifact(session, project_id, artifact_id)
+
+    result = await run_image_analysis(artifact.vfs_path, hint=None)
+
+    attempt = await _next_attempt_number(session, artifact_id)
+    new_row = ImageAnalysis(
+        project_id=project_id,
+        artifact_id=artifact_id,
+        run_id=None,
+        attempt_number=attempt,
+        raw_text=result.raw_text,
+        slide_title=result.slide_title,
+        bullets=result.bullets,
+        layout=result.layout,
+        visual_summary=result.visual_summary,
+        chart_or_diagram=result.chart_or_diagram,
+        emphasis=result.emphasis,
+        confidence_low_high=result.confidence_low_high,
+    )
+    session.add(new_row)
+    await session.flush()
+
+    # Supersede any prior current row for this artifact.
+    await session.execute(
+        update(ImageAnalysis)
+        .where(
+            ImageAnalysis.artifact_id == artifact_id,
+            ImageAnalysis.id != new_row.id,
+            ImageAnalysis.superseded_by.is_(None),
+        )
+        .values(superseded_by=new_row.id)
+    )
+    await session.commit()
+    await session.refresh(new_row)
+    return ImageAnalysisResponse.model_validate(new_row)
+
+
+@router.post(
     "/{project_id}/image_analyses/{analysis_id}/redo",
     response_model=ImageAnalysisResponse,
     status_code=status.HTTP_201_CREATED,
