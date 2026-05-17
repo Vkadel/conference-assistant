@@ -10,7 +10,7 @@ Per AGENTS.md § "Search providers go through the abstraction" and
   providers.
 """
 
-from .host_tools import extract_text_from_image
+from .host_tools import extract_text_from_image, propose_themes
 from .router import TOOL_REGISTRY, EffectClass, ToolDescriptor
 
 __all__ = [
@@ -18,4 +18,5 @@ __all__ = [
     "EffectClass",
     "ToolDescriptor",
     "extract_text_from_image",
+    "propose_themes",
 ]

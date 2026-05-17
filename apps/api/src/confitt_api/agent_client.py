@@ -46,3 +46,31 @@ async def stream_run(
         stream_mode=["updates", "messages", "custom"],
     ):
         yield event
+
+
+async def resume_run(
+    thread_id: str,
+    user_response: dict[str, Any],
+) -> AsyncIterator[Any]:
+    """Resume an interrupted run with the user's structured response.
+
+    Args:
+        thread_id: The langgraph thread to resume into.
+        user_response: The structured payload that replaces the interrupted
+            tool's output (e.g. `{accepted: [...], rejected: [...], edited: {}}`
+            for `propose_themes`).
+
+    Yields:
+        Raw SDK event objects from the resumed run.
+    """
+    from langgraph_sdk import get_client  # noqa: PLC0415
+
+    settings = get_settings()
+    client = get_client(url=settings.langgraph_url)
+    async for event in client.runs.stream(
+        thread_id=thread_id,
+        assistant_id=settings.langgraph_graph_id,
+        command={"resume": user_response},
+        stream_mode=["updates", "messages", "custom"],
+    ):
+        yield event

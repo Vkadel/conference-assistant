@@ -7,8 +7,9 @@ Single-user prototype: every request implicitly belongs to
 import hashlib
 import json
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
@@ -21,9 +22,9 @@ from .. import agent_client
 from ..config import get_settings
 from ..db import SessionLocal, get_session
 from ..heic import heic_to_jpeg, is_heic
-from ..models import AgentRun, Artifact, Project
+from ..models import AgentRun, Artifact, Interrupt, Project
 from ..schemas import ArtifactResponse, ProjectCreate, ProjectResponse, RunCreateResponse
-from ..transcripts import record_transcript_event
+from ..transcripts import next_seq_for_run, record_transcript_event
 from ..vfs import LocalVfsBackend
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -212,23 +213,102 @@ async def create_run(
     return RunCreateResponse.model_validate(run)
 
 
+def _detect_interrupt(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the interrupt envelope if `payload` signals an HITL pause, else None.
+
+    Looks for langgraph's `__interrupt__` marker at the top level of the
+    payload's data, or nested one level down (which is what `stream_mode=
+    ["updates"]` produces under per-node updates).
+    """
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return None
+    if "__interrupt__" in data:
+        return {"interrupts": data["__interrupt__"]}
+    for value in data.values():
+        if isinstance(value, dict) and "__interrupt__" in value:
+            return {"interrupts": value["__interrupt__"]}
+    return None
+
+
+def _interrupt_kind(envelope: dict[str, Any]) -> str:
+    """Best-effort extraction of which tool triggered the interrupt."""
+    interrupts = envelope.get("interrupts")
+    if isinstance(interrupts, list) and interrupts:
+        first = interrupts[0]
+        if isinstance(first, dict):
+            value = first.get("value")
+            if isinstance(value, dict):
+                tool_call = value.get("tool_call")
+                if isinstance(tool_call, dict):
+                    name = tool_call.get("name")
+                    if isinstance(name, str):
+                        return name
+    return "propose_themes"  # PR3 only emits this kind; widen in later PRs
+
+
+async def _stream_events_to_sse(
+    session: AsyncSession,
+    run: AgentRun,
+    event_iter: AsyncIterator[Any],
+) -> AsyncIterator[dict[str, str]]:
+    """Shape an agent event iterator into SSE messages + persistence side-effects.
+
+    For each event: write a transcript row, detect interrupts (writing an
+    `Interrupt` row + emitting a typed SSE `interrupt` event), then emit
+    the raw event itself for the client.
+    """
+    seq = await next_seq_for_run(session, run.id)
+    try:
+        async for event in event_iter:
+            payload = event if isinstance(event, dict) else {"raw": str(event)}
+            await record_transcript_event(session, run.id, seq, payload)
+            seq += 1
+
+            envelope = _detect_interrupt(payload)
+            if envelope is not None:
+                kind = _interrupt_kind(envelope)
+                interrupt = Interrupt(run_id=run.id, kind=kind, prompt_jsonb=envelope)
+                session.add(interrupt)
+                await session.flush()
+                yield {
+                    "event": "interrupt",
+                    "data": json.dumps(
+                        {
+                            "interrupt_id": str(interrupt.id),
+                            "kind": kind,
+                            "payload": envelope,
+                        },
+                        default=str,
+                    ),
+                }
+
+            yield {
+                "event": str(payload.get("event") or payload.get("type") or "message"),
+                "data": json.dumps(payload, default=str),
+            }
+        run.status = "succeeded"
+    except Exception as exc:  # surface to client + transcript
+        run.status = "failed"
+        await record_transcript_event(session, run.id, seq, {"event": "error", "detail": str(exc)})
+        yield {"event": "error", "data": json.dumps({"detail": str(exc)})}
+    finally:
+        await session.commit()
+
+
 @router.get("/{project_id}/runs/{run_id}/events")
 async def stream_run_events(
     project_id: UUID,
     run_id: UUID,
 ) -> EventSourceResponse:
-    """Proxy `langgraph dev`'s SSE stream, writing transcript rows as we go."""
+    """Proxy `langgraph dev`'s SSE stream, writing transcript + interrupt rows."""
 
     async def _gen() -> AsyncIterator[dict[str, str]]:
-        # Open our own session so it lives for the duration of the stream.
         async with SessionLocal() as session:
             run = await session.get(AgentRun, run_id)
             if run is None or run.project_id != project_id:
                 yield {"event": "error", "data": json.dumps({"detail": "run not found"})}
                 return
-
-            project = await session.get(Project, project_id)
-            assert project is not None  # nosec  # FK guarantees this
 
             artifact_rows = (
                 (
@@ -252,34 +332,62 @@ async def stream_run_events(
                     {
                         "role": "user",
                         "content": (
-                            "Extract text from these slide photos. "
+                            "Extract text from these slide photos and propose themes. "
                             f"Photo paths (JSON): {json.dumps(photo_paths)}"
                         ),
                     }
                 ],
             }
 
-            seq = 0
-            try:
-                async for event in agent_client.stream_run(run.langgraph_thread_id, input_payload):
-                    payload = event if isinstance(event, dict) else {"raw": str(event)}
-                    await record_transcript_event(session, run_id, seq, payload)
-                    seq += 1
-                    yield {
-                        "event": str(payload.get("event") or payload.get("type") or "message"),
-                        "data": json.dumps(payload, default=str),
-                    }
-                run.status = "succeeded"
-            except Exception as exc:  # surface to client + transcript
-                run.status = "failed"
-                await record_transcript_event(
-                    session,
-                    run_id,
-                    seq,
-                    {"event": "error", "detail": str(exc)},
-                )
-                yield {"event": "error", "data": json.dumps({"detail": str(exc)})}
-            finally:
-                await session.commit()
+            async for sse_event in _stream_events_to_sse(
+                session,
+                run,
+                agent_client.stream_run(run.langgraph_thread_id, input_payload),
+            ):
+                yield sse_event
+
+    return EventSourceResponse(_gen())
+
+
+# ─── Resume an interrupted run ─────────────────────────────────────────────
+
+
+class ResumeRequest(BaseModel):
+    """Inbound payload for POST /api/projects/{id}/runs/{run_id}/resume."""
+
+    interrupt_id: UUID
+    response: dict[str, Any]
+
+
+@router.post("/{project_id}/runs/{run_id}/resume")
+async def resume_run_route(
+    project_id: UUID,
+    run_id: UUID,
+    payload: ResumeRequest,
+) -> EventSourceResponse:
+    """Resume a paused run with the user's structured interrupt response."""
+
+    async def _gen() -> AsyncIterator[dict[str, str]]:
+        async with SessionLocal() as session:
+            run = await session.get(AgentRun, run_id)
+            if run is None or run.project_id != project_id:
+                yield {"event": "error", "data": json.dumps({"detail": "run not found"})}
+                return
+            interrupt = await session.get(Interrupt, payload.interrupt_id)
+            if interrupt is None or interrupt.run_id != run_id:
+                yield {"event": "error", "data": json.dumps({"detail": "interrupt not found"})}
+                return
+
+            interrupt.response_jsonb = payload.response
+            interrupt.resolved_at = datetime.now(UTC)
+            run.status = "running"
+            await session.commit()
+
+            async for sse_event in _stream_events_to_sse(
+                session,
+                run,
+                agent_client.resume_run(run.langgraph_thread_id, payload.response),
+            ):
+                yield sse_event
 
     return EventSourceResponse(_gen())

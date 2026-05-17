@@ -52,6 +52,13 @@ TOOL_REGISTRY: dict[str, ToolDescriptor] = {
         sub_agent_whitelist=frozenset({"ocr-agent"}),
         network=True,  # calls Anthropic
     ),
+    "propose_themes": ToolDescriptor(
+        name="propose_themes",
+        effect=EffectClass.WRITE_INTERNAL,  # writes to interrupt state, not external surface
+        sub_agent_whitelist=None,  # orchestrator-only (per AGENTS.md HITL rule);
+        # sub-agents return data, orchestrator decides when to interrupt
+        network=False,
+    ),
 }
 
 

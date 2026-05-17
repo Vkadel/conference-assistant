@@ -7,6 +7,7 @@ write-behind worker lands when SSE latency matters.
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import AgentRunTranscript
@@ -31,3 +32,16 @@ async def record_transcript_event(
     )
     session.add(transcript)
     await session.flush()
+
+
+async def next_seq_for_run(session: AsyncSession, run_id: UUID) -> int:
+    """Return the next monotonic `seq` for `run_id` (0 if no rows yet).
+
+    Used when a resume call extends an existing run's transcript — `seq`
+    must stay monotonic across all event batches for a single run.
+    """
+    result = await session.execute(
+        select(func.max(AgentRunTranscript.seq)).where(AgentRunTranscript.run_id == run_id)
+    )
+    current_max = result.scalar()
+    return 0 if current_max is None else int(current_max) + 1
