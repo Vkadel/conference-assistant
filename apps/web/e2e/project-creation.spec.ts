@@ -34,10 +34,11 @@ test.describe("project creation", () => {
     // Pull the new project id out of the URL for teardown.
     const match = page.url().match(/\/projects\/([0-9a-f-]{36})/);
     expect(match).not.toBeNull();
-    createdProjectId = match![1];
+    const newProjectId = match![1]!;
+    createdProjectId = newProjectId;
 
     // Project should be readable through the API now.
-    const project = await getProject(createdProjectId, API_BASE);
+    const project = await getProject(newProjectId, API_BASE);
     expect(project.name).toBe(name);
     expect(project.audience_profile).toContain("engineers");
 

@@ -115,6 +115,16 @@ export async function requireServicesUp(): Promise<void> {
   }
 }
 
+/** Verify langgraph dev is reachable — only the agent spec needs this. */
+export async function requireLanggraphUp(): Promise<void> {
+  const url = process.env.CONFITT_LANGGRAPH_URL ?? "http://localhost:2024";
+  const r = await fetch(`${url}/ok`).catch(() => null);
+  expect(
+    r?.ok,
+    `langgraph dev unreachable at ${url}/ok — start with: cd apps/agent && uv run langgraph dev --port 2024 --no-browser --allow-blocking`,
+  ).toBe(true);
+}
+
 /** Re-export getProject so specs don't reach into lib/api.ts directly. */
 export { getProject };
 

@@ -41,9 +41,13 @@ _JUDGE_SOURCE = "llm_judge:v0"
 def _extract_themes_from_interrupt(prompt_jsonb: dict[str, Any]) -> list[ThemeForScoring]:
     """Parse the candidate themes out of an Interrupt.prompt_jsonb payload.
 
-    Shape is what `routes/projects.py::_detect_interrupt` builds:
-      {"interrupts": [{"id": "...", "value": {"tool_call": {"name": "propose_themes",
-                                                              "args": {"themes": [...]}}}}]}
+    Shape is what `routes/projects.py::_detect_interrupt` builds. Handles
+    both langgraph SDK shapes:
+      {"interrupts": [{"value": {"tool_call": {"name": "propose_themes",
+                                                  "args": {"themes": [...]}}}}]}
+    or
+      {"interrupts": [{"value": {"action_requests": [{"name": "propose_themes",
+                                                       "args": {"themes": [...]}}]}}]}
     """
     interrupts = prompt_jsonb.get("interrupts")
     if not isinstance(interrupts, list) or not interrupts:
@@ -54,10 +58,21 @@ def _extract_themes_from_interrupt(prompt_jsonb: dict[str, Any]) -> list[ThemeFo
     value = first.get("value")
     if not isinstance(value, dict):
         return []
+    args_dict: dict[str, Any] | None = None
     tool_call = value.get("tool_call")
-    if not isinstance(tool_call, dict):
+    if isinstance(tool_call, dict):
+        args_dict = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else None
+    if args_dict is None:
+        action_requests = value.get("action_requests")
+        if isinstance(action_requests, list) and action_requests:
+            first_req = action_requests[0]
+            if isinstance(first_req, dict):
+                req_args = first_req.get("args")
+                if isinstance(req_args, dict):
+                    args_dict = req_args
+    if args_dict is None:
         return []
-    themes_raw = (tool_call.get("args") or {}).get("themes") or []
+    themes_raw = args_dict.get("themes") or []
     out: list[ThemeForScoring] = []
     for idx, t in enumerate(themes_raw):
         if not isinstance(t, dict):

@@ -44,7 +44,9 @@ test.describe("analysis edit + redo", () => {
       await import("node:fs/promises")
     ).readFile(path.join(FIXTURES, "01-title-slide.jpg"));
     const file = new File([buffer], "01-title-slide.jpg", { type: "image/jpeg" });
-    const [artifact] = await uploadArtifact(project.id, file, API_BASE);
+    const uploaded = await uploadArtifact(project.id, file, API_BASE);
+    const artifact = uploaded[0];
+    if (!artifact) throw new Error("upload returned no artifacts");
     await waitForArtifactCount(project.id, 1);
 
     const initial = await analyzeArtifact(project.id, artifact.id, API_BASE);

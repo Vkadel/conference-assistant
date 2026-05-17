@@ -11,7 +11,9 @@
     "format": "prettier --write .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:e2e": "playwright test --config=e2e/playwright.config.ts"
+    "test:e2e": "playwright test --config=e2e/playwright.config.ts --grep-invert=@agent",
+    "test:e2e:agent": "RUN_E2E_AGENT=1 playwright test --config=e2e/playwright.config.ts --grep=@agent",
+    "test:e2e:all": "RUN_E2E_AGENT=1 playwright test --config=e2e/playwright.config.ts"
   },
   "dependencies": {
     "next": "16.2.6",
