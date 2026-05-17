@@ -1,14 +1,152 @@
-/** Typed wrapper around the FastAPI `/healthz` route. */
+/** Typed wrapper around the Confitt FastAPI backend. */
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
+// ─── Types (mirror the Pydantic schemas in apps/api/src/confitt_api/schemas) ─
 
 export type Health = {
   status: "ok" | "degraded";
   db: "ok" | "unreachable";
 };
 
-export async function fetchHealth(baseUrl: string): Promise<Health> {
+export type Project = {
+  id: string;
+  name: string;
+  year: number;
+  dates_start: string; // YYYY-MM-DD
+  dates_end: string;
+  audience_profile: string;
+  created_at: string; // ISO-8601
+};
+
+export type ProjectCreate = {
+  name: string;
+  year: number;
+  dates_start: string;
+  dates_end: string;
+  audience_profile: string;
+};
+
+export type Artifact = {
+  id: string;
+  project_id: string;
+  kind: string;
+  vfs_path: string;
+  mime: string;
+  sha256: string;
+  byte_size: number;
+  created_at: string;
+};
+
+export type Run = {
+  id: string;
+  project_id: string;
+  langgraph_thread_id: string;
+  status: "pending" | "running" | "succeeded" | "failed" | "cancelled";
+  started_at: string;
+};
+
+export type ThemeCandidate = {
+  claim: string;
+  evidence_refs: string[];
+  confidence: number;
+};
+
+export type InterruptPayload = {
+  interrupt_id: string;
+  kind: string;
+  payload: unknown;
+};
+
+export type ResumeRequest = {
+  interrupt_id: string;
+  response: {
+    accepted: number[];
+    rejected: number[];
+    edited: Record<string, string>;
+  };
+};
+
+// ─── Calls ────────────────────────────────────────────────────────────────
+
+export async function fetchHealth(baseUrl: string = API_BASE): Promise<Health> {
   const response = await fetch(`${baseUrl}/healthz`);
-  if (!response.ok) {
-    throw new Error(`/healthz returned ${response.status}`);
-  }
+  if (!response.ok) throw new Error(`/healthz returned ${response.status}`);
   return (await response.json()) as Health;
+}
+
+export async function createProject(
+  payload: ProjectCreate,
+  baseUrl: string = API_BASE,
+): Promise<Project> {
+  const response = await fetch(`${baseUrl}/api/projects`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`POST /api/projects ${response.status}: ${detail}`);
+  }
+  return (await response.json()) as Project;
+}
+
+export async function getProject(id: string, baseUrl: string = API_BASE): Promise<Project> {
+  const response = await fetch(`${baseUrl}/api/projects/${id}`);
+  if (!response.ok) throw new Error(`GET /api/projects/${id} ${response.status}`);
+  return (await response.json()) as Project;
+}
+
+export async function uploadArtifact(
+  projectId: string,
+  file: File,
+  baseUrl: string = API_BASE,
+): Promise<Artifact> {
+  const form = new FormData();
+  form.append("file", file);
+  const response = await fetch(`${baseUrl}/api/projects/${projectId}/artifacts`, {
+    method: "POST",
+    body: form,
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`POST artifacts ${response.status}: ${detail}`);
+  }
+  return (await response.json()) as Artifact;
+}
+
+export async function ingestLocalPath(
+  projectId: string,
+  path: string,
+  baseUrl: string = API_BASE,
+): Promise<Artifact[]> {
+  const response = await fetch(`${baseUrl}/api/projects/${projectId}/ingest_local_path`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`POST ingest_local_path ${response.status}: ${detail}`);
+  }
+  return (await response.json()) as Artifact[];
+}
+
+export async function createRun(projectId: string, baseUrl: string = API_BASE): Promise<Run> {
+  const response = await fetch(`${baseUrl}/api/projects/${projectId}/runs`, { method: "POST" });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`POST /runs ${response.status}: ${detail}`);
+  }
+  return (await response.json()) as Run;
+}
+
+// SSE-returning calls: see ./sse.ts for the stream consumer.
+
+export function runEventsUrl(projectId: string, runId: string, baseUrl: string = API_BASE): string {
+  return `${baseUrl}/api/projects/${projectId}/runs/${runId}/events`;
+}
+
+export function runResumeUrl(projectId: string, runId: string, baseUrl: string = API_BASE): string {
+  return `${baseUrl}/api/projects/${projectId}/runs/${runId}/resume`;
 }
