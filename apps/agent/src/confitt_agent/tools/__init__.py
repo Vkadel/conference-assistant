@@ -19,6 +19,7 @@ from .capability_gate import (
     reset as reset_gate,
 )
 from .host_tools import (
+    execute_skill_script,
     extract_text_from_image,
     fetch_url,
     propose_themes,
@@ -32,6 +33,7 @@ __all__ = [
     "EffectClass",
     "ToolDescriptor",
     "can_call",
+    "execute_skill_script",
     "extract_text_from_image",
     "fetch_url",
     "gated_denial_message",

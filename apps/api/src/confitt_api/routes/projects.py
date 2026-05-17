@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Response, UploadFile, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -317,6 +317,42 @@ async def create_run(
     await session.commit()
     await session.refresh(run)
     return RunCreateResponse.model_validate(run)
+
+
+# ─── Deck retrieval (PR8b) ─────────────────────────────────────────────────
+
+
+@router.get("/{project_id}/runs/{run_id}/deck", response_class=Response)
+async def get_run_deck(
+    project_id: UUID,
+    run_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    download: bool = False,
+) -> Response:
+    """Serve the HTML deck produced by `execute_skill_script("html-build", ...)`.
+
+    The deck lives at a deterministic VFS path the orchestrator writes via
+    the html-build skill: ``dev-user/<project_id>/decks/<run_id>.html``.
+    PR8b stores no `decks` table row — the file's presence in VFS IS the
+    deck. Later PRs can add provenance/history if multi-deck workflows
+    matter.
+    """
+    run = await session.get(AgentRun, run_id)
+    if run is None or run.project_id != project_id:
+        raise HTTPException(status_code=404, detail="run not found")
+
+    rel_path = f"{_project_prefix(project_id)}/decks/{run_id}.html"
+    vfs = _vfs()
+    if not vfs.exists(rel_path):
+        raise HTTPException(status_code=404, detail="deck not yet rendered")
+
+    content = vfs.read(rel_path).decode("utf-8")
+    headers = {}
+    if download:
+        headers["content-disposition"] = (
+            f'attachment; filename="confitt-{project_id}-{run_id}.html"'
+        )
+    return Response(content=content, media_type="text/html; charset=utf-8", headers=headers)
 
 
 def _detect_interrupt(payload: dict[str, Any]) -> dict[str, Any] | None:

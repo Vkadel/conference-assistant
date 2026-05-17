@@ -7,14 +7,17 @@ PR5: `transcribe_audio` (faster-whisper `distil-large-v3` on the host).
 PR6: `web_search` + `fetch_url` (Tavily / Exa / Jina via the SearchProvider
      abstraction; every response is wrapped in `<untrusted_external>` and
      subject to F11 capability gating).
+PR8b: `execute_skill_script` — subprocess-runs a SKILL's render script
+     against a stdin-supplied JSON payload (prototype's stand-in for
+     deepagents' QuickJS/Modal `execute` capability).
 
-Future tools (deck-export, evidence-checker, etc.) land alongside the
-sub-agents that need them.
+Future tools (deck-export, etc.) land alongside the sub-agents that need them.
 """
 
 import asyncio
 import base64
 import json
+import sys
 import tempfile
 from pathlib import Path
 from typing import Annotated, Any
@@ -32,6 +35,7 @@ from ..search import (
 from ..search import (
     extract_url as jina_extract_url,
 )
+from ..skills_loader import skills_root
 from ..vfs import LocalVfsBackend
 from .capability_gate import (
     can_call,
@@ -275,3 +279,71 @@ async def fetch_url(
         return f"fetch_url failed: {exc}"
     mark_untrusted_seen()
     return untrusted_wrap(markdown, source=f"fetch:jina:{query_hash(url)}")
+
+
+# ─── Skill execution (PR8b) ───────────────────────────────────────────────
+
+_RENDER_SCRIPT_TIMEOUT_S = 30.0
+
+
+@tool
+async def execute_skill_script(
+    skill_name: Annotated[
+        str, "Skill directory name under apps/agent/skills/ (e.g. 'html-build')."
+    ],
+    args_json: Annotated[str, "JSON payload passed to the script on stdin."],
+    output_relpath: Annotated[
+        str,
+        "Relative path inside CONFITT_VFS_ROOT where the script's output file should land.",
+    ],
+) -> dict[str, Any]:
+    """Subprocess-run a SKILL's `render.py` against a stdin-supplied payload.
+
+    Prototype's stand-in for deepagents' QuickJS / Modal `execute` capability
+    (per docs/prototype-scope.md "Code execution: Direct Python for skill
+    scripts; no QuickJS layer; prototype doesn't need the security/cost
+    separation").
+
+    Returns the script's stdout (parsed as JSON when possible) plus the
+    resolved output path. On non-zero exit, returns ``{"error": stderr}``.
+    """
+    settings = get_settings()
+    vfs_root = Path(settings.vfs_root).expanduser().resolve()  # noqa: ASYNC240  # local dev; trio not in stack
+    skill_dir = skills_root() / skill_name
+    script = skill_dir / "render.py"
+
+    if not script.exists():
+        return {"error": f"skill {skill_name!r} has no render.py at {script}"}
+
+    out_abs = (vfs_root / output_relpath).resolve()
+    if not out_abs.is_relative_to(vfs_root):
+        return {"error": f"output_relpath escapes VFS root: {output_relpath!r}"}
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(script),
+        str(out_abs),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(args_json.encode("utf-8")),
+            timeout=_RENDER_SCRIPT_TIMEOUT_S,
+        )
+    except TimeoutError:
+        proc.kill()
+        return {"error": f"skill {skill_name!r} timed out after {_RENDER_SCRIPT_TIMEOUT_S}s"}
+
+    if proc.returncode != 0:
+        return {"error": stderr.decode("utf-8", errors="replace").strip()}
+
+    stdout_text = stdout.decode("utf-8", errors="replace").strip()
+    try:
+        parsed = json.loads(stdout_text) if stdout_text else {}
+    except json.JSONDecodeError:
+        parsed = {"raw_stdout": stdout_text}
+    parsed["output_relpath"] = output_relpath
+    return parsed
