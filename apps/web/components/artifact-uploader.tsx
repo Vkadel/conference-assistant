@@ -2,13 +2,14 @@
 
 import { useState } from "react";
 
-import { ingestLocalPath, uploadArtifact, type Artifact } from "../lib/api";
+import { ingestLocalPath, ingestYoutube, uploadArtifact, type Artifact } from "../lib/api";
 
 export function ArtifactUploader({ projectId }: { projectId: string }) {
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [localPath, setLocalPath] = useState("");
+  const [youtubeUrl, setYoutubeUrl] = useState("");
 
   async function handleFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
@@ -17,7 +18,8 @@ export function ArtifactUploader({ projectId }: { projectId: string }) {
     try {
       const uploaded: Artifact[] = [];
       for (const file of Array.from(files)) {
-        uploaded.push(await uploadArtifact(projectId, file));
+        const rows = await uploadArtifact(projectId, file);
+        uploaded.push(...rows);
       }
       setArtifacts((prev) => [...prev, ...uploaded]);
     } catch (err) {
@@ -35,6 +37,21 @@ export function ArtifactUploader({ projectId }: { projectId: string }) {
       const added = await ingestLocalPath(projectId, localPath.trim());
       setArtifacts((prev) => [...prev, ...added]);
       setLocalPath("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleYoutube() {
+    if (!youtubeUrl.trim()) return;
+    setUploading(true);
+    setError(null);
+    try {
+      const row = await ingestYoutube(projectId, youtubeUrl.trim());
+      setArtifacts((prev) => [...prev, row]);
+      setYoutubeUrl("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -65,6 +82,23 @@ export function ArtifactUploader({ projectId }: { projectId: string }) {
         </button>
       </div>
 
+      <div className="flex gap-2">
+        <input
+          type="url"
+          value={youtubeUrl}
+          onChange={(e) => setYoutubeUrl(e.target.value)}
+          placeholder="https://www.youtube.com/watch?v=… (conference talk)"
+          className="flex-1 rounded border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+        />
+        <button
+          onClick={handleYoutube}
+          disabled={uploading || !youtubeUrl.trim()}
+          className="rounded border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm text-zinc-300 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Ingest YouTube
+        </button>
+      </div>
+
       {error && (
         <div className="rounded border border-red-700 bg-red-950 px-3 py-2 font-mono text-xs text-red-300">
           {error}
@@ -77,11 +111,19 @@ export function ArtifactUploader({ projectId }: { projectId: string }) {
             Uploaded ({artifacts.length})
           </div>
           <ul className="mt-2 space-y-1 font-mono text-xs text-zinc-400">
-            {artifacts.map((a) => (
-              <li key={a.id} className="truncate">
-                · {a.vfs_path.split("/").pop()} ({Math.round(a.byte_size / 1024)} KB)
-              </li>
-            ))}
+            {artifacts.map((a) => {
+              const kindGlyph = a.kind === "audio" ? "♪" : a.kind === "video" ? "▶" : "·";
+              const ytTag =
+                a.source_jsonb && (a.source_jsonb as { provider?: string }).provider === "youtube"
+                  ? " [yt]"
+                  : "";
+              return (
+                <li key={a.id} className="truncate">
+                  {kindGlyph} {a.vfs_path.split("/").pop()} ({Math.round(a.byte_size / 1024)} KB)
+                  {ytTag}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}
@@ -122,13 +164,13 @@ function DropZone({
       <input
         type="file"
         multiple
-        accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif,.jpg,.jpeg,.png"
+        accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif,.jpg,.jpeg,.png,.mp4,.mov,.m4v,.webm"
         onChange={(e) => onDrop(e.currentTarget.files)}
         className="hidden"
       />
       {uploading
         ? "uploading…"
-        : "drop slide photos here (HEIC is auto-converted) — or click to pick"}
+        : "drop slide photos or videos here (HEIC → JPEG, MP4 → audio extracted) — or click to pick"}
     </label>
   );
 }

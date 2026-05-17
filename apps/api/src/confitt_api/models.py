@@ -50,7 +50,7 @@ class Project(Base):
 
 
 class Artifact(Base):
-    """A single user-uploaded file (photo / audio / video / note)."""
+    """A single user-uploaded or ingested artifact (photo / audio / video / note)."""
 
     __tablename__ = "artifacts"
 
@@ -66,6 +66,7 @@ class Artifact(Base):
     mime: Mapped[str] = mapped_column(String(128), nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_jsonb: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

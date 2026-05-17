@@ -5,6 +5,7 @@ import {
   createRun,
   fetchHealth,
   ingestLocalPath,
+  ingestYoutube,
   runEventsUrl,
   runResumeUrl,
   uploadArtifact,
@@ -88,7 +89,85 @@ describe("createProject", () => {
 describe("uploadArtifact", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it("sends multipart FormData and returns the parsed artifact", async () => {
+  it("sends multipart FormData and returns the parsed artifact list", async () => {
+    const sent: { url?: string; init?: RequestInit } = {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        sent.url = url;
+        sent.init = init;
+        return new Response(
+          JSON.stringify([
+            {
+              id: "a1",
+              project_id: "p1",
+              kind: "photo",
+              vfs_path: "dev-user/p1/photos/abc.jpg",
+              mime: "image/jpeg",
+              sha256: "abc",
+              byte_size: 10,
+              created_at: "2026-05-17T00:00:00Z",
+            },
+          ]),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const file = new File([new Uint8Array([1, 2, 3])], "slide.jpg", {
+      type: "image/jpeg",
+    });
+    const rows = await uploadArtifact("p1", file, "http://x");
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.id).toBe("a1");
+    expect(sent.url).toBe("http://x/api/projects/p1/artifacts");
+    expect(sent.init?.method).toBe("POST");
+    expect(sent.init?.body).toBeInstanceOf(FormData);
+  });
+
+  it("returns both rows when a video upload extracts audio", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify([
+              {
+                id: "v1",
+                kind: "video",
+                vfs_path: "v/path",
+                mime: "video/mp4",
+                byte_size: 100,
+                sha256: "a",
+                project_id: "p1",
+                created_at: "x",
+              },
+              {
+                id: "a1",
+                kind: "audio",
+                vfs_path: "a/path",
+                mime: "audio/wav",
+                byte_size: 50,
+                sha256: "b",
+                project_id: "p1",
+                created_at: "x",
+              },
+            ]),
+            { status: 201, headers: { "content-type": "application/json" } },
+          ),
+      ),
+    );
+    const file = new File([new Uint8Array([1])], "talk.mp4", { type: "video/mp4" });
+    const rows = await uploadArtifact("p1", file, "http://x");
+    expect(rows.map((r) => r.kind)).toEqual(["video", "audio"]);
+  });
+});
+
+describe("ingestYoutube", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("POSTs the URL as JSON and returns the audio artifact", async () => {
     const sent: { url?: string; init?: RequestInit } = {};
     vi.stubGlobal(
       "fetch",
@@ -99,11 +178,12 @@ describe("uploadArtifact", () => {
           JSON.stringify({
             id: "a1",
             project_id: "p1",
-            kind: "photo",
-            vfs_path: "dev-user/p1/photos/abc.jpg",
-            mime: "image/jpeg",
+            kind: "audio",
+            vfs_path: "dev-user/p1/audio/abc.wav",
+            mime: "audio/wav",
             sha256: "abc",
-            byte_size: 10,
+            byte_size: 1234,
+            source_jsonb: { provider: "youtube", video_id: "dQw4w9WgXcQ" },
             created_at: "2026-05-17T00:00:00Z",
           }),
           { status: 201, headers: { "content-type": "application/json" } },
@@ -111,15 +191,16 @@ describe("uploadArtifact", () => {
       }),
     );
 
-    const file = new File([new Uint8Array([1, 2, 3])], "slide.jpg", {
-      type: "image/jpeg",
-    });
-    const artifact = await uploadArtifact("p1", file, "http://x");
+    const artifact = await ingestYoutube(
+      "p1",
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "http://x",
+    );
 
-    expect(artifact.id).toBe("a1");
-    expect(sent.url).toBe("http://x/api/projects/p1/artifacts");
-    expect(sent.init?.method).toBe("POST");
-    expect(sent.init?.body).toBeInstanceOf(FormData);
+    expect(artifact.kind).toBe("audio");
+    expect(artifact.source_jsonb).toMatchObject({ provider: "youtube" });
+    expect(sent.url).toBe("http://x/api/projects/p1/ingest_youtube");
+    expect(JSON.parse(sent.init?.body as string).url).toContain("youtube.com");
   });
 });
 

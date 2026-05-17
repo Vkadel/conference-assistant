@@ -59,6 +59,12 @@ TOOL_REGISTRY: dict[str, ToolDescriptor] = {
         # sub-agents return data, orchestrator decides when to interrupt
         network=False,
     ),
+    "transcribe_audio": ToolDescriptor(
+        name="transcribe_audio",
+        effect=EffectClass.READ,
+        sub_agent_whitelist=frozenset({"transcribe-agent"}),
+        network=False,  # faster-whisper runs locally on CPU; no API call
+    ),
 }
 
 
