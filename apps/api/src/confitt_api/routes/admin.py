@@ -1,0 +1,309 @@
+"""Admin scoring routes (PR9).
+
+Per `docs/prototype-scope.md` § Validation session steps 7-9:
+- GET  /api/admin/runs/{rid}/score-data — bundle of themes + labels
+- POST /api/admin/runs/{rid}/labels — author submits one label
+- POST /api/admin/runs/{rid}/judge — trigger the LLM-judge over all themes
+- GET  /api/admin/runs/{rid}/trajectory — replay event log
+
+Hardcoded single-user prototype: there's no auth check on "admin" —
+the same `user_id="dev-user"` from settings covers it.
+"""
+
+from typing import Annotated, Any
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..db import get_session
+from ..judge import judge_theme
+from ..models import AgentRun, AgentRunTranscript, Interrupt, QualityLabel
+from ..schemas import (
+    LabelSubmitRequest,
+    QualityLabelResponse,
+    ScoreDataResponse,
+    ThemeForScoring,
+    TrajectoryEvent,
+)
+
+router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+_EXPERT_SOURCE = "expert:vir"
+_JUDGE_SOURCE = "llm_judge:v0"
+
+
+# ─── Extract themes from the propose_themes interrupt ─────────────────────
+
+
+def _extract_themes_from_interrupt(prompt_jsonb: dict[str, Any]) -> list[ThemeForScoring]:
+    """Parse the candidate themes out of an Interrupt.prompt_jsonb payload.
+
+    Shape is what `routes/projects.py::_detect_interrupt` builds:
+      {"interrupts": [{"id": "...", "value": {"tool_call": {"name": "propose_themes",
+                                                              "args": {"themes": [...]}}}}]}
+    """
+    interrupts = prompt_jsonb.get("interrupts")
+    if not isinstance(interrupts, list) or not interrupts:
+        return []
+    first = interrupts[0]
+    if not isinstance(first, dict):
+        return []
+    value = first.get("value")
+    if not isinstance(value, dict):
+        return []
+    tool_call = value.get("tool_call")
+    if not isinstance(tool_call, dict):
+        return []
+    themes_raw = (tool_call.get("args") or {}).get("themes") or []
+    out: list[ThemeForScoring] = []
+    for idx, t in enumerate(themes_raw):
+        if not isinstance(t, dict):
+            continue
+        out.append(
+            ThemeForScoring(
+                index=idx,
+                claim=str(t.get("claim", "")),
+                evidence_refs=list(t.get("evidence_refs") or []),
+                confidence=float(t["confidence"]) if "confidence" in t else None,
+            )
+        )
+    return out
+
+
+# ─── GET /admin/runs/{rid}/score-data ─────────────────────────────────────
+
+
+@router.get("/runs/{run_id}/score-data", response_model=ScoreDataResponse)
+async def get_score_data(
+    run_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> ScoreDataResponse:
+    """Return everything the scoring page needs in one call."""
+    run = await session.get(AgentRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+
+    # Get project metadata for audience_profile
+    from ..models import Project  # noqa: PLC0415
+
+    project = await session.get(Project, run.project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="project not found")
+
+    # Find the propose_themes interrupt for this run (latest one)
+    interrupt_rows = (
+        (
+            await session.execute(
+                select(Interrupt)
+                .where(Interrupt.run_id == run_id, Interrupt.kind == "propose_themes")
+                .order_by(Interrupt.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not interrupt_rows:
+        # Run hasn't reached the interrupt yet, or used a different kind.
+        themes: list[ThemeForScoring] = []
+    else:
+        themes = _extract_themes_from_interrupt(interrupt_rows[0].prompt_jsonb)
+
+    # Existing labels (both expert and judge)
+    label_rows = (
+        (
+            await session.execute(
+                select(QualityLabel)
+                .where(QualityLabel.run_id == run_id)
+                .order_by(QualityLabel.theme_index, QualityLabel.source)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    return ScoreDataResponse(
+        run_id=run_id,
+        project_id=run.project_id,
+        audience_profile=project.audience_profile,
+        themes=themes,
+        labels=[QualityLabelResponse.model_validate(r) for r in label_rows],
+    )
+
+
+# ─── POST /admin/runs/{rid}/labels ────────────────────────────────────────
+
+
+@router.post(
+    "/runs/{run_id}/labels",
+    response_model=QualityLabelResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def submit_expert_label(
+    run_id: UUID,
+    payload: LabelSubmitRequest,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> QualityLabelResponse:
+    """Persist one author label. Multiple labels per (run, theme) are kept."""
+    run = await session.get(AgentRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+
+    # Look up the original theme claim from the most recent propose_themes interrupt
+    interrupt_rows = (
+        (
+            await session.execute(
+                select(Interrupt)
+                .where(Interrupt.run_id == run_id, Interrupt.kind == "propose_themes")
+                .order_by(Interrupt.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    themes = (
+        _extract_themes_from_interrupt(interrupt_rows[0].prompt_jsonb) if interrupt_rows else []
+    )
+    theme_claim = ""
+    for t in themes:
+        if t.index == payload.theme_index:
+            theme_claim = t.claim
+            break
+
+    label = QualityLabel(
+        id=uuid4(),
+        run_id=run_id,
+        theme_index=payload.theme_index,
+        theme_claim=theme_claim,
+        source=_EXPERT_SOURCE,
+        would_use=payload.would_use,
+        whats_missing=payload.whats_missing,
+        rubric_jsonb=payload.rubric,
+    )
+    session.add(label)
+    await session.commit()
+    await session.refresh(label)
+    return QualityLabelResponse.model_validate(label)
+
+
+# ─── POST /admin/runs/{rid}/judge ─────────────────────────────────────────
+
+
+@router.post(
+    "/runs/{run_id}/judge",
+    response_model=list[QualityLabelResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def run_judge(
+    run_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[QualityLabelResponse]:
+    """Run the LLM-judge over all themes in this run; write judge labels."""
+    run = await session.get(AgentRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    from ..models import Project  # noqa: PLC0415
+
+    project = await session.get(Project, run.project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="project not found")
+
+    interrupt_rows = (
+        (
+            await session.execute(
+                select(Interrupt)
+                .where(Interrupt.run_id == run_id, Interrupt.kind == "propose_themes")
+                .order_by(Interrupt.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    themes = (
+        _extract_themes_from_interrupt(interrupt_rows[0].prompt_jsonb) if interrupt_rows else []
+    )
+    if not themes:
+        raise HTTPException(status_code=400, detail="no themes to judge")
+
+    written: list[QualityLabel] = []
+    for theme in themes:
+        verdict = await judge_theme(
+            audience_profile=project.audience_profile,
+            theme_claim=theme.claim,
+            evidence_refs=theme.evidence_refs,
+        )
+        label = QualityLabel(
+            id=uuid4(),
+            run_id=run_id,
+            theme_index=theme.index,
+            theme_claim=theme.claim,
+            source=_JUDGE_SOURCE,
+            would_use=verdict.would_use,
+            whats_missing=verdict.whats_missing,
+            rubric_jsonb=verdict.rubric,
+        )
+        session.add(label)
+        written.append(label)
+
+    await session.commit()
+    for label in written:
+        await session.refresh(label)
+    return [QualityLabelResponse.model_validate(label) for label in written]
+
+
+# ─── GET /admin/runs/{rid}/trajectory ─────────────────────────────────────
+
+
+def _summarize_event(payload: dict[str, Any]) -> str:
+    """One-line text summary the trajectory replay shows inline."""
+    event = payload.get("event") or payload.get("type") or "event"
+    data = payload.get("data")
+    if isinstance(data, dict):
+        # Pick out a representative key
+        for key in ("orchestrator", "messages", "updates", "custom", "__interrupt__"):
+            if key in data:
+                value = data[key]
+                summary = str(value)
+                return f"{event}: {key} → {summary[:120]}"
+        keys = list(data.keys())
+        return f"{event}: keys={keys[:5]}"
+    return f"{event}"
+
+
+@router.get(
+    "/runs/{run_id}/trajectory",
+    response_model=list[TrajectoryEvent],
+)
+async def get_trajectory(
+    run_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[TrajectoryEvent]:
+    """Return the run's transcript events shaped for the replay panel."""
+    run = await session.get(AgentRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+
+    rows = (
+        (
+            await session.execute(
+                select(AgentRunTranscript)
+                .where(AgentRunTranscript.run_id == run_id)
+                .order_by(AgentRunTranscript.seq)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        TrajectoryEvent(
+            seq=row.seq,
+            ts=row.ts,
+            kind=row.kind,
+            source=row.source,
+            summary=_summarize_event(row.payload_jsonb),
+            payload_jsonb=row.payload_jsonb,
+        )
+        for row in rows
+    ]
