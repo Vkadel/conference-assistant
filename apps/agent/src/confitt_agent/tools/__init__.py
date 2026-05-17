@@ -2,22 +2,44 @@
 
 Per AGENTS.md § "Search providers go through the abstraction" and
 § "Compose behavior through middleware":
-- Host tools live in `host_tools.py`.
-- The router declares each tool's effect class (read | write_internal |
-  write_external) so the F11 capability gate can enforce "no external
-  writes in a turn that contains <untrusted_external> content."
-- PR2 ships the declaration; enforcement lands in PR5 with the search
-  providers.
+- Host tools live in `host_tools.py`
+- The router declares each tool's effect class
+- F11 enforcement (PR6) lives in `capability_gate.py` and is invoked
+  inline at the top of each gated tool
 """
 
-from .host_tools import extract_text_from_image, propose_themes, transcribe_audio
+from .capability_gate import (
+    can_call,
+    gated_denial_message,
+    mark_untrusted_seen,
+    query_hash,
+    untrusted_wrap,
+)
+from .capability_gate import (
+    reset as reset_gate,
+)
+from .host_tools import (
+    extract_text_from_image,
+    fetch_url,
+    propose_themes,
+    transcribe_audio,
+    web_search,
+)
 from .router import TOOL_REGISTRY, EffectClass, ToolDescriptor
 
 __all__ = [
     "TOOL_REGISTRY",
     "EffectClass",
     "ToolDescriptor",
+    "can_call",
     "extract_text_from_image",
+    "fetch_url",
+    "gated_denial_message",
+    "mark_untrusted_seen",
     "propose_themes",
+    "query_hash",
+    "reset_gate",
     "transcribe_audio",
+    "untrusted_wrap",
+    "web_search",
 ]

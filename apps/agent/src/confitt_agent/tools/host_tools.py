@@ -4,6 +4,9 @@ PR2: `extract_text_from_image` (Claude vision OCR).
 PR3: `propose_themes` (HITL interrupt — pauses the orchestrator until the
      user accepts/edits/rejects the candidate themes).
 PR5: `transcribe_audio` (faster-whisper `distil-large-v3` on the host).
+PR6: `web_search` + `fetch_url` (Tavily / Exa / Jina via the SearchProvider
+     abstraction; every response is wrapped in `<untrusted_external>` and
+     subject to F11 capability gating).
 
 Future tools (deck-export, evidence-checker, etc.) land alongside the
 sub-agents that need them.
@@ -11,6 +14,7 @@ sub-agents that need them.
 
 import asyncio
 import base64
+import json
 import tempfile
 from pathlib import Path
 from typing import Annotated, Any
@@ -20,7 +24,22 @@ from pydantic import BaseModel, Field
 
 from ..config import get_settings
 from ..llm import get_provider
+from ..search import (
+    ExaProvider,
+    SearchProviderError,
+    TavilyProvider,
+)
+from ..search import (
+    extract_url as jina_extract_url,
+)
 from ..vfs import LocalVfsBackend
+from .capability_gate import (
+    can_call,
+    gated_denial_message,
+    mark_untrusted_seen,
+    query_hash,
+    untrusted_wrap,
+)
 
 
 class SlideOcrResult(BaseModel):
@@ -196,3 +215,63 @@ async def transcribe_audio(
     wav_bytes = vfs.read(vfs_path)
     # faster-whisper is sync; offload to a thread so we don't block the loop.
     return await asyncio.to_thread(_run_whisper_sync, wav_bytes)
+
+
+# ─── External search (PR6) ────────────────────────────────────────────────
+
+
+@tool
+async def web_search(
+    query: Annotated[str, "Search query text."],
+    mode: Annotated[
+        str,
+        "Either 'lateral' (Tavily — keyword/topical) or 'adjacent' (Exa — semantic).",
+    ] = "lateral",
+    limit: Annotated[int, "Max results to return (default 5)."] = 5,
+) -> str:
+    """Search the web. Returns results wrapped in `<untrusted_external>`.
+
+    F11: after this returns, any subsequent call to a network tool in this
+    run is denied (the model must finish or emit an interrupt).
+    """
+    if not can_call("web_search"):
+        return gated_denial_message()
+    provider: TavilyProvider | ExaProvider
+    provider = TavilyProvider() if mode != "adjacent" else ExaProvider()
+    try:
+        results = await provider.execute(query, limit=limit)
+    except SearchProviderError as exc:
+        return f"web_search failed: {exc}"
+    payload = json.dumps(
+        [
+            {
+                "url": r.url,
+                "title": r.title,
+                "snippet": r.snippet,
+                "provider": r.provider,
+                "score": r.score,
+            }
+            for r in results
+        ]
+    )
+    mark_untrusted_seen()
+    return untrusted_wrap(payload, source=f"search:{provider.name}:{query_hash(query)}")
+
+
+@tool
+async def fetch_url(
+    url: Annotated[str, "Absolute https URL to fetch."],
+) -> str:
+    """Fetch a URL and return its content as Markdown (via Jina Reader).
+
+    F11: see `web_search` — denied after any prior untrusted-external return.
+    Returns content wrapped in `<untrusted_external>`.
+    """
+    if not can_call("fetch_url"):
+        return gated_denial_message()
+    try:
+        markdown = await jina_extract_url(url)
+    except SearchProviderError as exc:
+        return f"fetch_url failed: {exc}"
+    mark_untrusted_seen()
+    return untrusted_wrap(markdown, source=f"fetch:jina:{query_hash(url)}")
