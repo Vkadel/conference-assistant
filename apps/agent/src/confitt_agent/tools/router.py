@@ -77,6 +77,12 @@ TOOL_REGISTRY: dict[str, ToolDescriptor] = {
         sub_agent_whitelist=frozenset({"external-search-agent"}),
         network=True,
     ),
+    "execute_skill_script": ToolDescriptor(
+        name="execute_skill_script",
+        effect=EffectClass.WRITE_INTERNAL,  # writes to the VFS only
+        sub_agent_whitelist=None,  # orchestrator-only — sub-agents return data
+        network=False,
+    ),
 }
 
 

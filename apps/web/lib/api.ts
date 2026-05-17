@@ -168,3 +168,13 @@ export function runEventsUrl(projectId: string, runId: string, baseUrl: string =
 export function runResumeUrl(projectId: string, runId: string, baseUrl: string = API_BASE): string {
   return `${baseUrl}/api/projects/${projectId}/runs/${runId}/resume`;
 }
+
+export function runDeckUrl(
+  projectId: string,
+  runId: string,
+  options: { download?: boolean } = {},
+  baseUrl: string = API_BASE,
+): string {
+  const base = `${baseUrl}/api/projects/${projectId}/runs/${runId}/deck`;
+  return options.download ? `${base}?download=true` : base;
+}

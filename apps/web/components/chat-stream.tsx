@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
-import { runEventsUrl, runResumeUrl, type ThemeCandidate } from "../lib/api";
+import { runDeckUrl, runEventsUrl, runResumeUrl, type ThemeCandidate } from "../lib/api";
 import { streamSSE, type SSEEvent } from "../lib/sse";
 
 import { InterruptCard } from "./interrupt-card";
@@ -19,6 +19,20 @@ type EventRow = {
   event: string;
   data: string;
 };
+
+// Matches the orchestrator's locked final-line format:
+//   "Deck: dev-user/<project_id>/decks/<run_id>.html"
+const _DECK_LINE_RE = /Deck:\s+([^\s]+\/decks\/[^\s]+\.html)/;
+
+function _findDeckPath(events: EventRow[]): string | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const row = events[i];
+    if (!row) continue;
+    const match = row.data.match(_DECK_LINE_RE);
+    if (match && match[1]) return match[1];
+  }
+  return null;
+}
 
 export function ChatStream({ projectId, runId }: { projectId: string; runId: string }) {
   const [status, setStatus] = useState<RunStatus>("streaming");
@@ -96,9 +110,34 @@ export function ChatStream({ projectId, runId }: { projectId: string; runId: str
     }
   }
 
+  const deckPath = _findDeckPath(events);
+
   return (
     <div className="space-y-4">
       <StatusBadge status={status} />
+
+      {deckPath && (
+        <div className="rounded-lg border border-emerald-700 bg-emerald-950/30 p-4">
+          <div className="text-xs uppercase tracking-wider text-emerald-400">Deck ready</div>
+          <p className="mt-1 font-mono text-[11px] text-zinc-400">{deckPath}</p>
+          <div className="mt-3 flex gap-2">
+            <a
+              href={runDeckUrl(projectId, runId)}
+              target="_blank"
+              rel="noopener"
+              className="rounded bg-emerald-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-emerald-400"
+            >
+              View deck →
+            </a>
+            <a
+              href={runDeckUrl(projectId, runId, { download: true })}
+              className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+            >
+              Download .html
+            </a>
+          </div>
+        </div>
+      )}
 
       {events.length > 0 && (
         <div className="rounded border border-zinc-800 bg-zinc-900 p-3">

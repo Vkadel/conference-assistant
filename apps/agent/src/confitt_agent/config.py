@@ -4,6 +4,7 @@ All env-var access funnels through this module — no `os.environ` reads
 elsewhere. See AGENTS.md § "Code style".
 """
 
+import os
 from functools import lru_cache
 
 from pydantic import Field
@@ -52,7 +53,37 @@ class Settings(BaseSettings):
     search_budget_jina: int = Field(default=30)
 
 
+_PROVIDER_KEY_FIELDS: tuple[tuple[str, str], ...] = (
+    ("ANTHROPIC_API_KEY", "anthropic_api_key"),
+    ("OPENAI_API_KEY", "openai_api_key"),
+    ("GOOGLE_API_KEY", "google_api_key"),
+    ("TAVILY_API_KEY", "tavily_api_key"),
+    ("EXA_API_KEY", "exa_api_key"),
+    ("JINA_API_KEY", "jina_api_key"),
+)
+
+
+def _sync_provider_keys_to_environ(settings: Settings) -> None:
+    """Push provider keys from pydantic-settings into `os.environ`.
+
+    pydantic-settings reads `.env` but doesn't propagate values to `os.environ`.
+    LangChain's `init_chat_model` (and most provider SDKs) read `os.environ`
+    directly. Without this sync, a user with `OPENAI_API_KEY` in `.env` but
+    not exported in their shell would see `ModelFallbackMiddleware` try to
+    build `ChatOpenAI` and crash with "missing credentials" — even though
+    the key *was* configured.
+
+    Existing `os.environ` values are NEVER overwritten — shell exports win.
+    """
+    for env_key, attr in _PROVIDER_KEY_FIELDS:
+        value = getattr(settings, attr, "")
+        if value and not os.environ.get(env_key):
+            os.environ[env_key] = value
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return the process-wide `Settings` singleton."""
-    return Settings()
+    settings = Settings()
+    _sync_provider_keys_to_environ(settings)
+    return settings
