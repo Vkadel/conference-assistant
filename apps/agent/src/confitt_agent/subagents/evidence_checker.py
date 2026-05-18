@@ -20,7 +20,7 @@ INPUT: the orchestrator's user message contains a single JSON object:
   {
     "accepted_themes": [{"index": int, "claim": str}, ...],
     "evidence": {
-      "ocr": <OCR-per-photo JSON from ocr-agent>,
+      "ocr": <image-analysis JSON keyed by VFS path, from extraction-agent>,
       "transcripts": <transcripts-per-audio JSON from transcribe-agent>,
       "external": <external_notes JSON from external-search-agent>
     }

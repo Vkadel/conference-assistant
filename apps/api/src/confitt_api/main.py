@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
 from .db import get_session
-from .routes import admin_router, projects_router
+from .routes import admin_router, image_analyses_router, projects_router
 
 app = FastAPI(
     title="Confitt API",
@@ -32,6 +32,7 @@ app.add_middleware(
 
 app.include_router(projects_router)
 app.include_router(admin_router)
+app.include_router(image_analyses_router)
 
 
 class HealthResponse(BaseModel):

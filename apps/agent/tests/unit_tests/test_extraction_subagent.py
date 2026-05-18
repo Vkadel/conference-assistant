@@ -1,4 +1,4 @@
-"""Unit tests for the OCR sub-agent dict shape + `extract_text_from_image` tool."""
+"""Unit tests for the extraction sub-agent dict shape + `analyze_image` tool."""
 
 import base64
 import io
@@ -6,40 +6,40 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from confitt_agent.subagents import OCR_SUBAGENT, ocr_subagent_dict
+from confitt_agent.subagents import EXTRACTION_SUBAGENT, extraction_subagent_dict
 from confitt_agent.subagents.base import ExecutionMode
 from PIL import Image
 
 
 def test_subagent_dict_has_required_deepagents_keys() -> None:
     """deepagents v0.6 SubAgent TypedDict expects these exact keys."""
-    spec = ocr_subagent_dict()
-    assert spec["name"] == "ocr-agent"
+    spec = extraction_subagent_dict()
+    assert spec["name"] == "extraction-agent"
     assert "description" in spec
     assert "system_prompt" in spec
     assert "tools" in spec and len(spec["tools"]) == 1
 
 
 def test_subagent_metadata_is_async_per_prototype_scope() -> None:
-    """docs/prototype-scope.md locks OCR to async, off the critical path."""
-    assert OCR_SUBAGENT.execution_mode is ExecutionMode.ASYNC
+    """docs/prototype-scope.md locks image analysis to async, off the critical path."""
+    assert EXTRACTION_SUBAGENT.execution_mode is ExecutionMode.ASYNC
 
 
 def test_description_under_1024_chars_per_skill_convention() -> None:
     """AGENTS.md § "Skills are SKILL.md directories" caps descriptions at 1024."""
-    assert len(OCR_SUBAGENT.description) <= 1024
+    assert len(EXTRACTION_SUBAGENT.description) <= 1024
 
 
 def test_subagent_description_advertises_multimodal_fields() -> None:
-    """Theme-discovery upstream relies on these fields landing in the OCR record."""
-    desc = OCR_SUBAGENT.description
+    """Theme-discovery upstream relies on these fields landing in the analysis record."""
+    desc = EXTRACTION_SUBAGENT.description
     assert "visual_summary" in desc
     assert "chart_or_diagram" in desc
     assert "emphasis" in desc
     assert "layout" in desc
 
 
-async def test_extract_text_from_image_invokes_llm_with_base64(
+async def test_analyze_image_invokes_llm_with_base64(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -71,13 +71,13 @@ async def test_extract_text_from_image_invokes_llm_with_base64(
     captured_messages: list[Any] = []
     from confitt_agent.tools.host_tools import (  # noqa: PLC0415
         ChartOrDiagram,
-        SlideAnalysis,
+        ImageAnalysis,
     )
 
     class _FakeStructuredLLM:
-        async def ainvoke(self, messages: list[dict[str, Any]]) -> SlideAnalysis:
+        async def ainvoke(self, messages: list[dict[str, Any]]) -> ImageAnalysis:
             captured_messages.extend(messages)
-            return SlideAnalysis(
+            return ImageAnalysis(
                 raw_text="Hello slide",
                 slide_title="Hello slide",
                 bullets=[],
@@ -110,7 +110,7 @@ async def test_extract_text_from_image_invokes_llm_with_base64(
     monkeypatch.setattr(host_tools, "get_provider", lambda *_args, **_kw: _FakeProvider())
 
     # Act
-    result = await host_tools.extract_text_from_image.ainvoke({"vfs_path": rel})
+    result = await host_tools.analyze_image.ainvoke({"vfs_path": rel})
 
     # Assert — base64 image was sent
     assert result["raw_text"] == "Hello slide"
@@ -129,11 +129,71 @@ async def test_extract_text_from_image_invokes_llm_with_base64(
     assert result["emphasis"] == ["50%"]
 
 
-def test_slide_analysis_text_only_slide_accepts_null_chart() -> None:
-    """A text-only slide must validate with chart_or_diagram=None."""
-    from confitt_agent.tools.host_tools import SlideAnalysis  # noqa: PLC0415
+async def test_analyze_image_appends_hint_to_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a user-correction hint is passed, it lands in the prompt text."""
+    img = Image.new("RGB", (10, 10), color=(0, 255, 0))
+    out = io.BytesIO()
+    img.save(out, format="JPEG")
+    image_bytes = out.getvalue()
 
-    s = SlideAnalysis(
+    vfs_root = tmp_path / "vfs"
+    vfs_root.mkdir()
+    rel = "dev-user/proj/photos/hint.jpg"
+    (vfs_root / "dev-user" / "proj" / "photos").mkdir(parents=True)
+    (vfs_root / rel).write_bytes(image_bytes)
+
+    monkeypatch.setenv("CONFITT_VFS_ROOT", str(vfs_root))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-placeholder")
+
+    from confitt_agent import config  # noqa: PLC0415
+
+    config.get_settings.cache_clear()
+
+    captured: list[Any] = []
+    from confitt_agent.tools.host_tools import ImageAnalysis  # noqa: PLC0415
+
+    class _FakeLLM:
+        async def ainvoke(self, messages: list[dict[str, Any]]) -> ImageAnalysis:
+            captured.extend(messages)
+            return ImageAnalysis(
+                raw_text="",
+                bullets=[],
+                layout="mixed",
+                visual_summary="",
+                emphasis=[],
+                confidence_low_high=True,
+            )
+
+    class _FakeChat:
+        def with_structured_output(self, _s: Any) -> _FakeLLM:
+            return _FakeLLM()
+
+    class _FakeProvider:
+        def build_chat_model(self) -> _FakeChat:
+            return _FakeChat()
+
+    from confitt_agent.tools import host_tools  # noqa: PLC0415
+
+    monkeypatch.setattr(host_tools, "get_provider", lambda *_a, **_k: _FakeProvider())
+
+    await host_tools.analyze_image.ainvoke(
+        {"vfs_path": rel, "hint": "you missed the bar chart bottom-right"}
+    )
+
+    user_msg = captured[0]
+    text_block = next(b for b in user_msg["content"] if b["type"] == "text")
+    assert "USER CORRECTION HINT" in text_block["text"]
+    assert "bar chart bottom-right" in text_block["text"]
+
+
+def test_image_analysis_text_only_slide_accepts_null_chart() -> None:
+    """A text-only slide must validate with chart_or_diagram=None."""
+    from confitt_agent.tools.host_tools import ImageAnalysis  # noqa: PLC0415
+
+    s = ImageAnalysis(
         raw_text="Just a title slide",
         slide_title="Welcome",
         bullets=[],

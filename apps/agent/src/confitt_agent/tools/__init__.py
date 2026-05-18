@@ -19,8 +19,8 @@ from .capability_gate import (
     reset as reset_gate,
 )
 from .host_tools import (
+    analyze_image,
     execute_skill_script,
-    extract_text_from_image,
     fetch_url,
     propose_themes,
     transcribe_audio,
@@ -32,9 +32,9 @@ __all__ = [
     "TOOL_REGISTRY",
     "EffectClass",
     "ToolDescriptor",
+    "analyze_image",
     "can_call",
     "execute_skill_script",
-    "extract_text_from_image",
     "fetch_url",
     "gated_denial_message",
     "mark_untrusted_seen",

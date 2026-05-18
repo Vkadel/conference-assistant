@@ -3,7 +3,7 @@
 End-to-end workflow (post-PR8b):
 
     user message (project + photo paths + audio paths)
-      → task(ocr-agent)            (PR2)
+      → task(extraction-agent)     (PR2; was ocr-agent)
       → task(transcribe-agent)     (PR5)
       → task(external-search-agent) (PR6)
       → task(theme-discovery-agent, combined)  (PR3)
@@ -28,8 +28,8 @@ from .subagents import (
     deck_composer_subagent_dict,
     evidence_checker_subagent_dict,
     external_search_subagent_dict,
+    extraction_subagent_dict,
     insight_synthesizer_subagent_dict,
-    ocr_subagent_dict,
     theme_discovery_subagent_dict,
     transcribe_subagent_dict,
 )
@@ -38,14 +38,15 @@ from .tools import execute_skill_script, propose_themes
 SYSTEM_PROMPT = """You are Confitt, an agent that turns conference attendees' \
 raw artifacts into insight-first decks.
 
-The user's message contains three pieces of input:
-  - "project": {name, year, audience_profile, dates}
+The user's message contains:
+  - "project": {id, name, year, audience_profile}
+  - "run_id": the agent-run id (use this in the deck path)
   - "photo_paths": JSON list of slide-photo paths (may be empty)
   - "audio_paths": JSON list of audio paths (may be empty)
 
 Perform these steps in order. Do not skip any.
 
-1. If photo_paths is non-empty: dispatch `task("ocr-agent",
+1. If photo_paths is non-empty: dispatch `task("extraction-agent",
    "<user message verbatim>")` and await. Returns
    `{<path>: {raw_text, slide_title?, bullets[], layout, visual_summary, \
 chart_or_diagram?, emphasis[], confidence_low_high}}`. The fields
@@ -91,23 +92,32 @@ supporting_evidence_refs, open_questions}]}`. Pair each insight with the
 
 10. Call `execute_skill_script(skill_name="html-build",
     args_json="<the DeckOutline JSON as a string>",
-    output_relpath="dev-user/<project_id>/decks/<run_id>.html")`. This
-    runs the html-build skill, which writes the rendered HTML to the
-    VFS at the given path. Use the project_id and the langgraph thread
-    or run identifier you've seen in your context; if you don't have a
-    run_id, use the project_id as the deck name.
+    output_relpath="dev-user/{project.id}/decks/{run_id}.html")`.
+    Substitute the actual UUIDs from the user message — NOT the project
+    name. The API serves the deck only at that exact UUID-keyed path;
+    using the project name or any other label makes the deck
+    un-serveable.
 
 11. Reply to the user with:
     - the audience_framing of each insight (verbatim)
     - a final line referencing the deck path so the API can serve it,
       formatted exactly: `Deck: <output_relpath>`
 
-Do NOT summarize slide / transcript content yourself — let the user
-see the raw extraction. Do NOT skip the `propose_themes` interrupt."""
+CRITICAL RULES — read these before responding to the user.
+
+- After insight-synthesizer-agent returns, do NOT write a final reply
+  yet. Steps 9 and 10 are mandatory. The user is waiting on a rendered
+  deck, not a chat summary.
+- A response that contains the insights but no `Deck:` line is a FAIL.
+  Loop back and call deck-composer-agent + execute_skill_script BEFORE
+  you reply.
+- Do NOT summarize slide / transcript content yourself — let the user
+  see the raw extraction.
+- Do NOT skip the `propose_themes` interrupt."""
 
 
 _SUBAGENTS: Any = [
-    ocr_subagent_dict(),
+    extraction_subagent_dict(),
     transcribe_subagent_dict(),
     external_search_subagent_dict(),
     theme_discovery_subagent_dict(),

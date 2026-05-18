@@ -4,6 +4,7 @@ All env-var access funnels through this module — no `os.environ` reads
 elsewhere in the codebase. See AGENTS.md § "Code style".
 """
 
+import os
 from functools import lru_cache
 
 from pydantic import Field, PostgresDsn
@@ -53,9 +54,36 @@ class Settings(BaseSettings):
             "Audio download itself goes through yt-dlp and does not require this key."
         ),
     )
+    anthropic_api_key: str = Field(
+        default="",
+        description=(
+            "Anthropic API key — the API process calls Claude vision directly "
+            "via image_analysis.py (for /artifacts/{id}/analyze and /redo). "
+            "Without this key those endpoints return 500."
+        ),
+    )
+
+
+def _sync_anthropic_key_to_environ(settings: Settings) -> None:
+    """Push ANTHROPIC_API_KEY into os.environ.
+
+    pydantic-settings reads `.env` but doesn't propagate into os.environ.
+    `image_analysis.analyze_image` and `judge.judge_theme` both call
+    `os.environ.get("ANTHROPIC_API_KEY")` directly (matching the
+    Anthropic SDK convention). Without this sync, a `.env`-only key
+    silently fails.
+
+    Existing os.environ values are NEVER overwritten — shell exports
+    win, so production setups using AWS Secrets / Kubernetes secrets
+    keep their precedence.
+    """
+    if settings.anthropic_api_key and not os.environ.get("ANTHROPIC_API_KEY"):
+        os.environ["ANTHROPIC_API_KEY"] = settings.anthropic_api_key
 
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return the process-wide `Settings` singleton."""
-    return Settings()
+    settings = Settings()
+    _sync_anthropic_key_to_environ(settings)
+    return settings

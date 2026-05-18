@@ -52,6 +52,14 @@ class Settings(BaseSettings):
     search_budget_exa: int = Field(default=8)
     search_budget_jina: int = Field(default=30)
 
+    # Where the agent process POSTs persistence calls (analysis results,
+    # search hits). Defaults to the local FastAPI; override for staging/prod.
+    api_base_url: str = Field(
+        default="http://127.0.0.1:8000",
+        alias="CONFITT_API_BASE_URL",
+        description="Base URL for the FastAPI backend the agent posts to.",
+    )
+
 
 _PROVIDER_KEY_FIELDS: tuple[tuple[str, str], ...] = (
     ("ANTHROPIC_API_KEY", "anthropic_api_key"),

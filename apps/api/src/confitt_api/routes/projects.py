@@ -322,6 +322,96 @@ async def create_run(
 # ─── Deck retrieval (PR8b) ─────────────────────────────────────────────────
 
 
+@router.get("/{project_id}/artifacts", response_model=list[ArtifactResponse])
+async def list_artifacts(
+    project_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[ArtifactResponse]:
+    """List every artifact uploaded to a project, oldest first.
+
+    Used by the image-gallery UI to render thumbnails as soon as upload
+    completes — well before extraction has produced an image_analysis.
+    """
+    from sqlalchemy import select as _select  # noqa: PLC0415  # local-only
+
+    stmt = (
+        _select(Artifact)
+        .where(Artifact.project_id == project_id)
+        .order_by(Artifact.created_at.asc())
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [ArtifactResponse.model_validate(r) for r in rows]
+
+
+@router.get("/{project_id}/artifacts/{artifact_id}/content", response_class=Response)
+async def get_artifact_content(
+    project_id: UUID,
+    artifact_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> Response:
+    """Serve the raw bytes of an artifact (image, audio, etc).
+
+    Used by the image-gallery UI to render the original photo. Streams
+    the file from the VFS with the artifact's recorded MIME type.
+    """
+    artifact = await session.get(Artifact, artifact_id)
+    if artifact is None or artifact.project_id != project_id:
+        raise HTTPException(status_code=404, detail="artifact not found")
+
+    vfs = _vfs()
+    if not vfs.exists(artifact.vfs_path):
+        raise HTTPException(status_code=404, detail="artifact file missing from VFS")
+
+    content = vfs.read(artifact.vfs_path)
+    return Response(content=content, media_type=artifact.mime)
+
+
+@router.delete(
+    "/{project_id}/artifacts/{artifact_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_artifact(
+    project_id: UUID,
+    artifact_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> Response:
+    """Delete an artifact: the DB row, all cascade rows, and the VFS file.
+
+    `image_analyses` and any other rows with `ON DELETE CASCADE` go away
+    automatically. The VFS file is removed best-effort — if it's already
+    missing we still complete the DB delete so the user isn't stuck with
+    an unreachable row.
+    """
+    artifact = await session.get(Artifact, artifact_id)
+    if artifact is None or artifact.project_id != project_id:
+        raise HTTPException(status_code=404, detail="artifact not found")
+
+    vfs_path = artifact.vfs_path
+    await session.delete(artifact)
+    await session.commit()
+
+    # Best-effort: remove the file from the VFS. If anything goes wrong
+    # (already gone, permission issue), log and move on — the DB is the
+    # source of truth and that's already consistent. Offloaded to a thread
+    # so the async handler doesn't block on disk I/O.
+    import asyncio  # noqa: PLC0415  # local-only
+
+    vfs = _vfs()
+    if vfs.exists(vfs_path):
+        await asyncio.to_thread(_unlink_quiet, get_settings().vfs_root, vfs_path)
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _unlink_quiet(vfs_root: str, vfs_path: str) -> None:
+    """Best-effort delete of a VFS file. Swallows OS errors."""
+    try:
+        abs_path = Path(vfs_root).expanduser().resolve() / vfs_path
+        abs_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 @router.get("/{project_id}/runs/{run_id}/deck", response_class=Response)
 async def get_run_deck(
     project_id: UUID,
@@ -374,7 +464,14 @@ def _detect_interrupt(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _interrupt_kind(envelope: dict[str, Any]) -> str:
-    """Best-effort extraction of which tool triggered the interrupt."""
+    """Best-effort extraction of which tool triggered the interrupt.
+
+    Handles both shapes the langgraph SDK has emitted for HITL interrupts:
+    - value.tool_call.name (older deepagents builds)
+    - value.action_requests[].name (current builds)
+    Falls back to "propose_themes" since that's the only kind we currently
+    raise; widen when more interrupts ship.
+    """
     interrupts = envelope.get("interrupts")
     if isinstance(interrupts, list) and interrupts:
         first = interrupts[0]
@@ -386,7 +483,34 @@ def _interrupt_kind(envelope: dict[str, Any]) -> str:
                     name = tool_call.get("name")
                     if isinstance(name, str):
                         return name
-    return "propose_themes"  # PR3 only emits this kind; widen in later PRs
+                action_requests = value.get("action_requests")
+                if isinstance(action_requests, list) and action_requests:
+                    first_req = action_requests[0]
+                    if isinstance(first_req, dict):
+                        name = first_req.get("name")
+                        if isinstance(name, str):
+                            return name
+    return "propose_themes"
+
+
+def _normalize_event(event: Any) -> dict[str, Any]:  # noqa: ANN401  # SDK type sprawl
+    """Coerce a langgraph SDK event into a plain dict.
+
+    The SDK yields `StreamPart(event=str, data=Any, id=Optional[str])`
+    objects (dataclass-ish, NOT dicts). The earlier implementation
+    treated anything non-dict as `{"raw": str(event)}`, which buried
+    the `__interrupt__` marker inside an opaque repr — propose_themes
+    interrupts were never detected.
+    """
+    if isinstance(event, dict):
+        return event
+    if hasattr(event, "event") and hasattr(event, "data"):
+        return {
+            "event": getattr(event, "event", None),
+            "data": getattr(event, "data", None),
+            "id": getattr(event, "id", None),
+        }
+    return {"raw": str(event)}
 
 
 async def _stream_events_to_sse(
@@ -403,7 +527,7 @@ async def _stream_events_to_sse(
     seq = await next_seq_for_run(session, run.id)
     try:
         async for event in event_iter:
-            payload = event if isinstance(event, dict) else {"raw": str(event)}
+            payload = _normalize_event(event)
             await record_transcript_event(session, run.id, seq, payload)
             seq += 1
 
@@ -468,7 +592,13 @@ async def stream_run_events(
             run.status = "running"
             await session.commit()
 
+            # IMPORTANT: include project_id + run_id so the agent can build
+            # the deck-output path exactly the way the API expects to read it
+            # back: dev-user/<project_id>/decks/<run_id>.html. Without these
+            # the agent falls back to using the project NAME, the file lands
+            # at the wrong path, and GET /deck returns 404.
             project_meta = {
+                "id": str(project_id),
                 "name": project.name,
                 "year": project.year,
                 "audience_profile": project.audience_profile,
@@ -481,6 +611,7 @@ async def stream_run_events(
                             "Extract text from slides, transcribe audio, find external "
                             "coverage, and propose themes.\n"
                             f"project (JSON): {json.dumps(project_meta)}\n"
+                            f"run_id: {run_id}\n"
                             f"photo_paths (JSON): {json.dumps(photo_paths)}\n"
                             f"audio_paths (JSON): {json.dumps(audio_paths)}"
                         ),
@@ -502,10 +633,90 @@ async def stream_run_events(
 
 
 class ResumeRequest(BaseModel):
-    """Inbound payload for POST /api/projects/{id}/runs/{run_id}/resume."""
+    """Inbound payload for POST /api/projects/{id}/runs/{run_id}/resume.
+
+    `response` may be either:
+      - The deepagents-native shape `{"decisions": [{"type": "approve"|...}]}`
+        (passed through unchanged), or
+      - The legacy UI shape `{"accepted": [int], "rejected": [int], "edited":
+        {int: str}}` indexed into the proposed-themes list. Translated to a
+        single deepagents `decisions[]` with an "edit" action that prunes
+        rejected themes and applies edits, or "approve" if nothing changed.
+    """
 
     interrupt_id: UUID
     response: dict[str, Any]
+
+
+def _translate_resume_response(legacy: dict[str, Any], interrupt: Interrupt) -> dict[str, Any]:
+    """Map `{accepted, rejected, edited}` to the deepagents `{decisions: [...]}` shape.
+
+    If the payload already has a `decisions` key, return it untouched. Otherwise,
+    look up the proposed themes from the interrupt's prompt_jsonb, drop the
+    rejected indices, apply edits to claim text, and emit a single
+    `{type: "edit", edited_action: {...}}` decision (or `{type: "approve"}` if
+    no changes).
+    """
+    if "decisions" in legacy:
+        return legacy
+
+    accepted = legacy.get("accepted") or []
+    rejected = legacy.get("rejected") or []
+    edited = legacy.get("edited") or {}
+
+    # Pull the original action_request from the interrupt envelope.
+    interrupts_list = interrupt.prompt_jsonb.get("interrupts") or []
+    first = interrupts_list[0] if interrupts_list else {}
+    value = first.get("value") if isinstance(first, dict) else {}
+    action_requests = (value.get("action_requests") if isinstance(value, dict) else None) or []
+    action = action_requests[0] if action_requests else {}
+    action_name = action.get("name") if isinstance(action, dict) else None
+    action_args = action.get("args") if isinstance(action, dict) else None
+    if not action_name or not isinstance(action_args, dict):
+        # Nothing to edit — approve as-is (best the translator can do).
+        return {"decisions": [{"type": "approve"}]}
+
+    original_themes = list(action_args.get("themes") or [])
+
+    # If nothing was rejected / edited and every theme was accepted, just approve.
+    edited_keys = {int(k) for k in (edited.keys() if isinstance(edited, dict) else [])}
+    rejected_set = {int(i) for i in rejected}
+    if (
+        not rejected_set
+        and not edited_keys
+        and (not accepted or len(accepted) == len(original_themes))
+    ):
+        return {"decisions": [{"type": "approve"}]}
+
+    # Otherwise: build the new themes list and send an edit decision.
+    accepted_set = {int(i) for i in accepted}
+    new_themes: list[dict[str, Any]] = []
+    for idx, theme in enumerate(original_themes):
+        if idx in rejected_set:
+            continue
+        if accepted and idx not in accepted_set:
+            continue
+        if not isinstance(theme, dict):
+            new_themes.append(theme)
+            continue
+        out_theme = theme
+        if idx in edited_keys:
+            edited_claim = edited.get(str(idx)) or edited.get(idx)
+            if isinstance(edited_claim, str):
+                out_theme = {**theme, "claim": edited_claim}
+        new_themes.append(out_theme)
+
+    return {
+        "decisions": [
+            {
+                "type": "edit",
+                "edited_action": {
+                    "name": action_name,
+                    "args": {**action_args, "themes": new_themes},
+                },
+            }
+        ]
+    }
 
 
 @router.post("/{project_id}/runs/{run_id}/resume")
@@ -532,10 +743,15 @@ async def resume_run_route(
             run.status = "running"
             await session.commit()
 
+            # deepagents expects {"decisions": [...]}. Translate the legacy
+            # {accepted, rejected, edited} shape the UI ships before
+            # forwarding to langgraph.
+            translated = _translate_resume_response(payload.response, interrupt)
+
             async for sse_event in _stream_events_to_sse(
                 session,
                 run,
-                agent_client.resume_run(run.langgraph_thread_id, payload.response),
+                agent_client.resume_run(run.langgraph_thread_id, translated),
             ):
                 yield sse_event
 

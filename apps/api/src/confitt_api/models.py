@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import (
     JSON,
     BigInteger,
+    Boolean,
     Date,
     DateTime,
     Float,
@@ -22,6 +23,7 @@ from sqlalchemy import (
     Text,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -92,6 +94,14 @@ class AgentRun(Base):
     status: Mapped[str] = mapped_column(
         String(16), nullable=False
     )  # pending|running|succeeded|failed|cancelled
+    # Three-phase pipeline (PR3-phase). NULL on legacy runs (single-shot
+    # orchestration); set explicitly for runs the new pipeline creates.
+    phase: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )  # extraction|search|synthesis
+    phase_status: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )  # pending|in_progress|awaiting_user|completed|failed
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -217,6 +227,112 @@ class Theme(Base):
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="proposed"
     )  # proposed|accepted|rejected|edited
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+
+class ImageAnalysis(Base):
+    """One multimodal analysis of one image (slide photo, whiteboard, etc.).
+
+    The "current" analysis for an artifact is the row with
+    `superseded_by IS NULL`. Redoing an image inserts a new row and points
+    the old one's `superseded_by` at it; manual field edits work the same
+    way so we keep a full history per artifact.
+    """
+
+    __tablename__ = "image_analyses"
+
+    id: Mapped[UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    artifact_id: Mapped[UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("artifacts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    run_id: Mapped[UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("agent_runs.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    raw_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    slide_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    bullets: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    layout: Mapped[str] = mapped_column(String(64), nullable=False, default="mixed")
+    visual_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    chart_or_diagram: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    emphasis: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    confidence_low_high: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    user_correction_hint: Mapped[str | None] = mapped_column(Text, nullable=True)
+    user_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    superseded_by: Mapped[UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("image_analyses.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+
+class SearchResult(Base):
+    """One external-search hit (Tavily, Exa, or Jina-extracted URL).
+
+    `query_source` distinguishes the initial agent-driven search from
+    user-triggered follow-ups (`find_more`, `find_more_about`).
+    `parent_search_id` is the result that prompted the follow-up so we can
+    reconstruct the search tree at review time.
+    """
+
+    __tablename__ = "search_results"
+
+    id: Mapped[UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    run_id: Mapped[UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("agent_runs.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    query: Mapped[str] = mapped_column(Text, nullable=False)
+    query_source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="initial"
+    )  # initial | find_more | find_more_about
+    parent_search_id: Mapped[UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("search_results.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    snippet: Mapped[str | None] = mapped_column(Text, nullable=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)  # tavily | exa | jina
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    full_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dismissed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

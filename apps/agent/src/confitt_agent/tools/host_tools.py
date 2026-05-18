@@ -1,7 +1,9 @@
 """Host-side tools the agent calls.
 
-PR2: `extract_text_from_image` (Claude vision — multimodal slide analysis:
-     text + layout + visual summary + chart/diagram structure + emphasis).
+PR2: `analyze_image` (Claude vision — multimodal image analysis: text +
+     layout + visual summary + chart/diagram structure + emphasis). The
+     three-phase pipeline (PR3-phase) wraps this in `extraction-agent`
+     and persists each result to the `image_analyses` table.
 PR3: `propose_themes` (HITL interrupt — pauses the orchestrator until the
      user accepts/edits/rejects the candidate themes).
 PR5: `transcribe_audio` (faster-whisper `distil-large-v3` on the host).
@@ -26,6 +28,7 @@ from typing import Annotated, Any
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
+from ..api_client import persist_image_analysis, project_id_from_vfs_path
 from ..config import get_settings
 from ..llm import get_provider
 from ..search import (
@@ -72,12 +75,15 @@ class ChartOrDiagram(BaseModel):
     )
 
 
-class SlideAnalysis(BaseModel):
-    """Multimodal slide analysis: text + visual structure from Claude vision.
+class ImageAnalysis(BaseModel):
+    """Multimodal image analysis: text + visual structure from Claude vision.
 
-    Replaces the prior text-only `SlideOcrResult` so theme-discovery sees
-    diagrams, charts, layout, and emphasis — not just bullets. See PR for
-    `feat/multimodal-slide-analysis` for rationale.
+    Returns both the text content (raw_text, bullets, slide_title-if-any)
+    and the visual content (layout, visual_summary, chart_or_diagram,
+    emphasis) so theme-discovery downstream has signal about what each
+    image *shows*, not only what it says. Slide-title-bearing images
+    populate `slide_title`; whiteboards, photos of speakers, etc. leave
+    it null.
     """
 
     raw_text: str = Field(description="Full text content of the slide, in reading order.")
@@ -124,10 +130,12 @@ class SlideAnalysis(BaseModel):
     )
 
 
-_SLIDE_PROMPT = (
-    "Analyze this conference slide. Return both its TEXT and its VISUAL "
-    "content — diagrams, charts, layout, and emphasis often carry the "
-    "insight, not just the bullet points.\n\n"
+_IMAGE_PROMPT = (
+    "Analyze this conference image. It might be a projected slide, a "
+    "whiteboard, a speaker photo, a vendor booth, a screenshot, or a "
+    "candid scene. Return both its TEXT and its VISUAL content — diagrams, "
+    "charts, layout, and emphasis often carry the insight, not just the "
+    "bullet points.\n\n"
     "Fields:\n"
     "- raw_text: full text in reading order, verbatim\n"
     "- slide_title: title if visually distinct, else null\n"
@@ -153,21 +161,28 @@ _SLIDE_PROMPT = (
 
 
 @tool
-async def extract_text_from_image(
-    vfs_path: Annotated[str, "Path of the slide image relative to CONFITT_VFS_ROOT."],
+async def analyze_image(
+    vfs_path: Annotated[str, "Path of the image relative to CONFITT_VFS_ROOT."],
+    hint: Annotated[
+        str | None,
+        "Optional user hint appended to the prompt — for redo with correction.",
+    ] = None,
 ) -> dict[str, Any]:
-    """Read a slide image from the VFS and analyze it via Claude vision.
+    """Read an image from the VFS and analyze it via Claude vision.
 
     Returns text AND visual content (layout, diagrams, charts, emphasis) so
-    downstream theme-discovery has signal about *what the slide shows* — not
-    only the words on it. Tool name kept for compatibility with the router.
+    downstream theme-discovery has signal about *what the image shows* — not
+    only the words on it. `hint` is appended to the analysis prompt when
+    present, used by the redo flow to nudge a corrected reading.
 
     Args:
         vfs_path: Relative path under CONFITT_VFS_ROOT, e.g.
             ``dev-user/<project_id>/photos/<sha256>.jpg``.
+        hint: User-supplied correction hint (e.g. "you missed the chart
+            in the bottom right").
 
     Returns:
-        Dict matching `SlideAnalysis`: raw_text, slide_title, bullets, layout,
+        Dict matching `ImageAnalysis`: raw_text, slide_title, bullets, layout,
         visual_summary, chart_or_diagram, emphasis, confidence_low_high.
     """
     settings = get_settings()
@@ -178,7 +193,14 @@ async def extract_text_from_image(
     b64 = base64.standard_b64encode(image_bytes).decode("ascii")
 
     provider = get_provider()
-    llm = provider.build_chat_model().with_structured_output(SlideAnalysis)
+    llm = provider.build_chat_model().with_structured_output(ImageAnalysis)
+    prompt_text = _IMAGE_PROMPT
+    if hint:
+        # Surfaced visually so the model treats it as a correction signal
+        # rather than blending it into the default instructions.
+        prompt_text = (
+            f"{_IMAGE_PROMPT}\n\nUSER CORRECTION HINT (apply on this pass):\n{hint.strip()}"
+        )
     message = {
         "role": "user",
         "content": [
@@ -190,14 +212,49 @@ async def extract_text_from_image(
                     "data": b64,
                 },
             },
-            {"type": "text", "text": _SLIDE_PROMPT},
+            {"type": "text", "text": prompt_text},
         ],
     }
     raw = await llm.ainvoke([message])
-    # `with_structured_output(SlideAnalysis)` returns a `SlideAnalysis` at
+    # `with_structured_output(ImageAnalysis)` returns a `ImageAnalysis` at
     # runtime but the typed signature is `dict | BaseModel`; coerce explicitly.
-    result = raw if isinstance(raw, SlideAnalysis) else SlideAnalysis.model_validate(raw)
-    return result.model_dump()
+    result = raw if isinstance(raw, ImageAnalysis) else ImageAnalysis.model_validate(raw)
+    analysis_dict = result.model_dump()
+
+    # Persist to the API so the carousel UI can render this image's analysis
+    # as it lands. Project id is encoded in the VFS path. Persistence
+    # failures are non-fatal — the analysis is still returned to the
+    # calling sub-agent so the agent run can complete.
+    project_id = project_id_from_vfs_path(vfs_path)
+    persisted: dict[str, Any] | None = None
+    if project_id:
+        persisted = await persist_image_analysis(
+            project_id,
+            vfs_path,
+            analysis_dict,
+            user_correction_hint=hint,
+        )
+
+    # Emit a custom stream event so the UI knows a new analysis is ready
+    # without polling. Best-effort: stream writer is only available inside
+    # a langgraph run context.
+    try:
+        from langgraph.config import get_stream_writer  # noqa: PLC0415
+
+        writer = get_stream_writer()
+        writer(
+            {
+                "kind": "image_analysis_ready",
+                "vfs_path": vfs_path,
+                "project_id": project_id,
+                "analysis_id": (persisted or {}).get("id"),
+            }
+        )
+    except (ImportError, RuntimeError, LookupError):
+        # Outside a langgraph run (eg. unit tests) — no writer available.
+        pass
+
+    return analysis_dict
 
 
 class ThemeCandidate(BaseModel):

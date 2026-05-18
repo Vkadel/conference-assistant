@@ -98,6 +98,26 @@ export async function getProject(id: string, baseUrl: string = API_BASE): Promis
   return (await response.json()) as Project;
 }
 
+export async function listArtifacts(
+  projectId: string,
+  baseUrl: string = API_BASE,
+): Promise<Artifact[]> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/artifacts`);
+  if (!r.ok) throw new Error(`GET artifacts ${r.status}: ${await r.text()}`);
+  return (await r.json()) as Artifact[];
+}
+
+export async function deleteArtifact(
+  projectId: string,
+  artifactId: string,
+  baseUrl: string = API_BASE,
+): Promise<void> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/artifacts/${artifactId}`, {
+    method: "DELETE",
+  });
+  if (!r.ok) throw new Error(`DELETE artifact ${r.status}: ${await r.text()}`);
+}
+
 export async function uploadArtifact(
   projectId: string,
   file: File,
@@ -177,6 +197,106 @@ export function runDeckUrl(
 ): string {
   const base = `${baseUrl}/api/projects/${projectId}/runs/${runId}/deck`;
   return options.download ? `${base}?download=true` : base;
+}
+
+// ─── Image analyses (Phase 1 of three-phase pipeline) ────────────────────
+
+export type ChartOrDiagram = {
+  kind: string;
+  description: string;
+  key_data_points: string[];
+};
+
+export type ImageAnalysis = {
+  id: string;
+  project_id: string;
+  artifact_id: string;
+  run_id: string | null;
+  attempt_number: number;
+  raw_text: string;
+  slide_title: string | null;
+  bullets: string[];
+  layout: string;
+  visual_summary: string;
+  chart_or_diagram: ChartOrDiagram | null;
+  emphasis: string[];
+  confidence_low_high: boolean;
+  user_correction_hint: string | null;
+  user_notes: string | null;
+  reviewed_at: string | null;
+  superseded_by: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ImageAnalysisEdit = {
+  raw_text?: string;
+  slide_title?: string | null;
+  bullets?: string[];
+  layout?: string;
+  visual_summary?: string;
+  chart_or_diagram?: ChartOrDiagram | null;
+  emphasis?: string[];
+  user_notes?: string | null;
+};
+
+export async function listImageAnalyses(
+  projectId: string,
+  baseUrl: string = API_BASE,
+): Promise<ImageAnalysis[]> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/image_analyses`);
+  if (!r.ok) throw new Error(`GET image_analyses ${r.status}: ${await r.text()}`);
+  return (await r.json()) as ImageAnalysis[];
+}
+
+export async function editImageAnalysis(
+  projectId: string,
+  analysisId: string,
+  payload: ImageAnalysisEdit,
+  baseUrl: string = API_BASE,
+): Promise<ImageAnalysis> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/image_analyses/${analysisId}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!r.ok) throw new Error(`PATCH image_analysis ${r.status}: ${await r.text()}`);
+  return (await r.json()) as ImageAnalysis;
+}
+
+export async function redoImageAnalysis(
+  projectId: string,
+  analysisId: string,
+  hint: string | null,
+  baseUrl: string = API_BASE,
+): Promise<ImageAnalysis> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/image_analyses/${analysisId}/redo`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ hint }),
+  });
+  if (!r.ok) throw new Error(`POST redo ${r.status}: ${await r.text()}`);
+  return (await r.json()) as ImageAnalysis;
+}
+
+export async function analyzeArtifact(
+  projectId: string,
+  artifactId: string,
+  baseUrl: string = API_BASE,
+): Promise<ImageAnalysis> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/artifacts/${artifactId}/analyze`, {
+    method: "POST",
+  });
+  if (!r.ok) throw new Error(`POST analyze ${r.status}: ${await r.text()}`);
+  return (await r.json()) as ImageAnalysis;
+}
+
+export function artifactContentUrl(
+  projectId: string,
+  artifactId: string,
+  baseUrl: string = API_BASE,
+): string {
+  return `${baseUrl}/api/projects/${projectId}/artifacts/${artifactId}/content`;
 }
 
 // ─── Admin scoring (PR9) ──────────────────────────────────────────────────

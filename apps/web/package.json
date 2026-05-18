@@ -10,7 +10,10 @@
     "lint": "prettier --check .",
     "format": "prettier --write .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:e2e": "playwright test --config=e2e/playwright.config.ts --grep-invert=@agent",
+    "test:e2e:agent": "RUN_E2E_AGENT=1 playwright test --config=e2e/playwright.config.ts --grep=@agent",
+    "test:e2e:all": "RUN_E2E_AGENT=1 playwright test --config=e2e/playwright.config.ts"
   },
   "dependencies": {
     "next": "16.2.6",
@@ -18,6 +21,7 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.60.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

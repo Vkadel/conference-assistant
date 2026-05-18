@@ -1,0 +1,7 @@
+.next/
+node_modules/
+dist/
+*.log
+e2e/playwright-report/
+playwright-report/
+test-results/

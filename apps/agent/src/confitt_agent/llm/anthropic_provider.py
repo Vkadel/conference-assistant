@@ -1,8 +1,8 @@
 """Concrete `AnthropicProvider` — wraps `ChatAnthropic` from langchain-anthropic.
 
 PR1 shipped the Protocol + the pinned model-ID constants only. PR2 adds
-the first real impl: the `extract_text_from_image` host tool calls this
-to do Claude vision OCR.
+the first real impl: the `analyze_image` host tool calls this to do
+Claude vision multimodal image analysis.
 """
 
 from functools import lru_cache
