@@ -592,7 +592,13 @@ async def stream_run_events(
             run.status = "running"
             await session.commit()
 
+            # IMPORTANT: include project_id + run_id so the agent can build
+            # the deck-output path exactly the way the API expects to read it
+            # back: dev-user/<project_id>/decks/<run_id>.html. Without these
+            # the agent falls back to using the project NAME, the file lands
+            # at the wrong path, and GET /deck returns 404.
             project_meta = {
+                "id": str(project_id),
                 "name": project.name,
                 "year": project.year,
                 "audience_profile": project.audience_profile,
@@ -605,6 +611,7 @@ async def stream_run_events(
                             "Extract text from slides, transcribe audio, find external "
                             "coverage, and propose themes.\n"
                             f"project (JSON): {json.dumps(project_meta)}\n"
+                            f"run_id: {run_id}\n"
                             f"photo_paths (JSON): {json.dumps(photo_paths)}\n"
                             f"audio_paths (JSON): {json.dumps(audio_paths)}"
                         ),

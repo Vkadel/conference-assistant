@@ -140,7 +140,7 @@ test.describe("@agent full single-shot run via langgraph", () => {
     await requireLanggraphUp();
   });
 
-  test.setTimeout(360_000); // 6 min ceiling — generous; typical is 2-3 min
+  test.setTimeout(540_000); // 9 min ceiling — typical resume tail can run ~5-7 min
 
   let projectId: string | null = null;
 
@@ -184,12 +184,20 @@ test.describe("@agent full single-shot run via langgraph", () => {
     expect(interruptId, "expected a propose_themes interrupt to fire").not.toBeNull();
     expect(proposedClaims.length, "expected at least one proposed theme").toBeGreaterThan(0);
 
-    // 4. Resume: accept all themes, then DRAIN the resume response (it's
-    //    a second SSE stream — without consuming it the agent never
-    //    actually advances past the pause).
+    // 4. Resume: accept all themes. The resume endpoint returns another
+    //    SSE stream that drives the rest of the agent (evidence ->
+    //    insight -> deck-compose -> html-build). We consume it but
+    //    short-circuit as soon as the deck file appears at the
+    //    UUID-keyed path the API serves it from — the agent's final
+    //    text response takes another minute or two after the deck is
+    //    written, which is wasted wall-clock for this assertion.
     const acceptedIndices = proposedClaims.map((_, i) => i);
     const resumeUrl = `${API_BASE}/api/projects/${project.id}/runs/${run.id}/resume`;
+    const deckUrl = `${API_BASE}/api/projects/${project.id}/runs/${run.id}/deck`;
     const resumeEventCounts: Record<string, number> = {};
+    let deckReady = false;
+    const startedAt = Date.now();
+
     for await (const ev of readSse(resumeUrl, {
       method: "POST",
       body: {
@@ -199,9 +207,19 @@ test.describe("@agent full single-shot run via langgraph", () => {
     })) {
       resumeEventCounts[ev.event] = (resumeEventCounts[ev.event] ?? 0) + 1;
       if (ev.event === "error") throw new Error(`resume stream errored: ${ev.data}`);
+      // Check the deck file every ~5s — cheap HEAD; bail out as soon as
+      // it materializes so the test doesn't wait on the final reply.
+      if ((Date.now() - startedAt) % 5000 < 200) {
+        const headRes = await fetch(deckUrl, { method: "HEAD" }).catch(() => null);
+        if (headRes?.ok) {
+          deckReady = true;
+          break;
+        }
+      }
     }
     console.log("initial-stream event counts:", eventCounts);
     console.log("resume-stream event counts:", resumeEventCounts);
+    console.log("deck ready mid-stream:", deckReady);
 
     // 5. After the stream closes, verify the deck rendered. The
     // orchestrator writes to dev-user/<pid>/decks/<rid>.html via the
