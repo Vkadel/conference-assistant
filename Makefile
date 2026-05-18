@@ -67,8 +67,13 @@ env: ## Copy .env.example → .env for every app that ships one.
 	  done; \
 	done
 
-## Dev (run each in its own terminal)
-.PHONY: up down restart logs ps dev dev-web dev-api dev-agent
+## Dev (foreground per-terminal OR background via dev-up)
+.PHONY: up down restart logs ps dev dev-web dev-api dev-agent dev-up dev-down dev-tail
+
+DEV_API_CMD   := $(UV) run --package confitt-api uvicorn confitt_api.main:app --reload --host 0.0.0.0 --port 8000
+DEV_AGENT_CMD := $(NX) run agent:dev
+DEV_WEB_CMD   := $(NX) run web:dev
+
 up: ## Start docker-compose (postgres + pgvector).
 	$(COMPOSE) up -d
 	@printf "$(GREEN)✓ Postgres up on :5432$(RESET)\n"
@@ -84,21 +89,69 @@ logs: ## Tail docker-compose logs.
 ps: ## Show docker-compose container status.
 	$(COMPOSE) ps
 
-dev-web: ## Run Next.js on :3000.
-	$(NX) run web:dev
+dev-api: ## Run FastAPI on :8000 (foreground; logs → logs/api.log, prior → .prev).
+	@mkdir -p logs
+	@[ -f logs/api.log ] && mv -f logs/api.log logs/api.log.prev || true
+	$(DEV_API_CMD) 2>&1 | tee logs/api.log
 
-dev-api: ## Run FastAPI on :8000 with reload.
-	$(UV) run --package confitt-api uvicorn confitt_api.main:app --reload --host 0.0.0.0 --port 8000
+dev-agent: ## Run `langgraph dev` on :2024 (foreground; logs → logs/agent.log).
+	@mkdir -p logs
+	@[ -f logs/agent.log ] && mv -f logs/agent.log logs/agent.log.prev || true
+	$(DEV_AGENT_CMD) 2>&1 | tee logs/agent.log
 
-dev-agent: ## Run `langgraph dev` on :2024.
-	$(NX) run agent:dev
+dev-web: ## Run Next.js on :3000 (foreground; logs → logs/web.log).
+	@mkdir -p logs
+	@[ -f logs/web.log ] && mv -f logs/web.log logs/web.log.prev || true
+	$(DEV_WEB_CMD) 2>&1 | tee logs/web.log
+
+dev-up: ## Start API + agent + web in background. Logs → logs/*.log, PIDs → logs/*.pid.
+	@mkdir -p logs
+	@for svc in api agent web; do \
+	  [ -f logs/$$svc.log ] && mv -f logs/$$svc.log logs/$$svc.log.prev || true; \
+	done
+	@nohup bash -c '$(DEV_API_CMD)'   > logs/api.log   2>&1 & echo $$! > logs/api.pid
+	@nohup bash -c '$(DEV_AGENT_CMD)' > logs/agent.log 2>&1 & echo $$! > logs/agent.pid
+	@nohup bash -c '$(DEV_WEB_CMD)'   > logs/web.log   2>&1 & echo $$! > logs/web.pid
+	@printf "$(GREEN)✓ started:$(RESET) api $$(cat logs/api.pid)  agent $$(cat logs/agent.pid)  web $$(cat logs/web.pid)\n"
+	@printf "$(DIM)  tail: make dev-tail [svc=api|agent|web]   stop: make dev-down$(RESET)\n"
+
+dev-down: ## Stop background dev processes (api + agent + web). Postgres untouched.
+	@for svc in api agent web; do \
+	  port=8000; [ $$svc = agent ] && port=2024; [ $$svc = web ] && port=3000; \
+	  if [ -f logs/$$svc.pid ]; then \
+	    pid=$$(cat logs/$$svc.pid); \
+	    if kill $$pid 2>/dev/null; then \
+	      printf "$(GREEN)  ✓ killed $$svc (pid $$pid)$(RESET)\n"; \
+	    else \
+	      printf "$(DIM)  • $$svc pid $$pid not running$(RESET)\n"; \
+	    fi; \
+	    rm -f logs/$$svc.pid; \
+	  fi; \
+	  port_pids=$$(lsof -ti:$$port 2>/dev/null || true); \
+	  if [ -n "$$port_pids" ]; then \
+	    echo $$port_pids | xargs kill 2>/dev/null || true; \
+	    printf "$(DIM)  • cleaned :$$port$(RESET)\n"; \
+	  fi; \
+	done
+
+dev-tail: ## Tail dev logs. Usage: make dev-tail [svc=api|agent|web] (default: all 3).
+	@svc=$${svc:-all}; \
+	if [ "$$svc" = "all" ]; then \
+	  tail -F logs/api.log logs/agent.log logs/web.log; \
+	else \
+	  tail -F logs/$$svc.log; \
+	fi
 
 dev: ## Print the dev runbook.
-	@printf "$(BOLD)Start each in its own terminal:$(RESET)\n"
+	@printf "$(BOLD)Foreground (each in its own terminal):$(RESET)\n"
 	@printf "  $(CYAN)make up$(RESET)         # postgres + pgvector\n"
-	@printf "  $(CYAN)make dev-api$(RESET)    # FastAPI on :8000\n"
-	@printf "  $(CYAN)make dev-agent$(RESET)  # langgraph dev on :2024\n"
-	@printf "  $(CYAN)make dev-web$(RESET)    # Next.js on :3000\n"
+	@printf "  $(CYAN)make dev-api$(RESET)    # FastAPI on :8000   → logs/api.log\n"
+	@printf "  $(CYAN)make dev-agent$(RESET)  # langgraph on :2024 → logs/agent.log\n"
+	@printf "  $(CYAN)make dev-web$(RESET)    # Next.js on :3000   → logs/web.log\n"
+	@printf "\n$(BOLD)Background (no terminals tied up):$(RESET)\n"
+	@printf "  $(CYAN)make up dev-up$(RESET)  # start postgres + all 3 dev servers\n"
+	@printf "  $(CYAN)make dev-tail$(RESET)   # tail logs/*.log (svc=api|agent|web for one)\n"
+	@printf "  $(CYAN)make dev-down$(RESET)   # stop the 3 dev servers (postgres stays)\n"
 
 ## Lint / format / typecheck (Nx-orchestrated)
 .PHONY: lint format typecheck check fix

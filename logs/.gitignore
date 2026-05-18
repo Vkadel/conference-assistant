@@ -1,0 +1,4 @@
+# Local dev logs from `make dev-*` and `make dev-up`. Ignore everything
+# except this file so the directory exists in the repo.
+*
+!.gitignore

@@ -113,8 +113,12 @@ Desktop.ini
 $RECYCLE.BIN/
 
 # ─── Logs / runtime ────────────────────────────────────────────────────────
+# `logs/` itself is checked in (with its own .gitignore) so make targets
+# can write to it without each contributor having to `mkdir`. Contents
+# are ignored via logs/.gitignore — keep both files in sync.
 *.log
-logs/
+logs/*
+!logs/.gitignore
 pids/
 *.pid
 *.seed
