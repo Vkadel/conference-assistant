@@ -5,6 +5,23 @@ testing by the author (Virginia) will surface issues she wants
 resolved — your job is reactive triage + fixes. This note is the
 quickest way to get useful in your first hour.
 
+## Start here — there's a live blocker
+
+**Issue #38: `BadRequestError` after `external-search-agent` returns its
+tool payload.** Surfaced in Virginia's manual testing on 2026-05-18.
+Hard-stops any agent run that gets past Phase 2 search. The good news
+is the search-agent now actually calls Tavily and returns real results
+(5 Interrupt-2026 recap URLs, ~12 KB of JSON); the bad news is Anthropic
+rejects the orchestrator's next call. The issue body has ranked
+hypotheses, a SQL query to pull the right transcript rows, and ranked
+fixes. **Diagnose before patching** — the hypothesis ranking depends on
+what was actually sent to Anthropic at the moment of failure.
+
+Companion: **#37 (LangSmith tracing)** — flipping `LANGSMITH_TRACING=true`
+in both `.env` files is a one-minute change that makes #38 dramatically
+easier to debug because you'll see the exact Anthropic request and
+response in LangSmith. Recommend doing that before opening #38.
+
 ## Before you do anything
 
 Read these in order:
