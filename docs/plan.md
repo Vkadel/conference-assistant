@@ -213,6 +213,59 @@ A dedicated **`docs/cost-reduction-roadmap.md`** captures the year-2+ in-housing
 
 ---
 
+## Deployment tiers
+
+Three discrete stages, each with its own stack. Don't skip a tier — each one
+proves a different thing before the next is worth building.
+
+### Tier 0: local-only (current)
+
+The author's laptop runs everything. `docker-compose` brings up Postgres +
+pgvector; `uv run uvicorn` runs the FastAPI; `uv run langgraph dev` runs the
+agent; `pnpm --filter web dev` runs Next.js. VFS is the local filesystem.
+Hardcoded `user_id = "dev-user"`.
+
+This is what `docs/prototype-scope.md` is sized to. It answers: **does the
+agent extract insightful themes from a real conference corpus?** Until this is
+demonstrably true on at least one full conference and one external reviewer
+could plausibly say "yes, these themes are insightful," we don't deploy.
+
+### Tier 1: prelaunch shared (next, before production)
+
+The point of this tier is to get **per-reviewer attribution + multi-author
+would-use signal**, which is what `docs/prototype-scope.md` § "Why we are not
+optimizing Cohen's κ" hinges on. The tier should be reachable in ~3-5 days of
+focused work once the Phase 2/3 backend lands.
+
+| Layer | Choice | Why |
+|---|---|---|
+| Frontend | **Vercel free tier** (Hobby) — connect repo, auto-deploy on push to `main`. Custom domain optional. | Free for prototype review traffic. Next.js native. No DX friction. |
+| Backend (FastAPI + LangGraph) | **Railway** ($5-20/mo) with a Dockerfile that runs both `uvicorn` and `langgraph dev` under a process manager (or systemd in container). Persistent disk for the VFS. | Cheapest hosting that supports an always-running process for langgraph and disk persistence. Single deploy unit keeps the operational surface tiny. |
+| Postgres + pgvector | **Neon** free tier (0.5 GB) OR **Railway plugin**. Either works; Neon has nicer DX. | Free for the data size we'll see in closed beta; pgvector supported on both. |
+| Auth | **WorkOS** — magic-link or single social provider for reviewers. Free tier covers <1M MAU. | Already named in this doc for production. Closed-beta reviewers + audit-log story comes "for free." |
+| Object storage (VFS) | Railway persistent disk for tier 1; defer S3 to tier 2. | Avoids the VFS interface swap before we even know if the agent is useful. The `LocalVfsBackend` interface is designed for the eventual swap, but it's not on the critical path here. |
+| Observability | **LangSmith** (already wired) + **Sentry** free tier for frontend + Python exceptions. PostHog deferred to tier 2. | Two services, both free, cover the prelaunch debug surface. |
+| Per-reviewer attribution | `user_id` from WorkOS session replaces the hardcoded `'dev-user'` in `projects.user_id`, `agent_runs.created_by` (new column), `quality_labels.source` (currently `expert:vir` — becomes `expert:<workos_user_id>`), and VFS prefix (`{user_id}/{project_id}/`). | The single biggest signal multiplier for the prototype is multi-author scoring. Build attribution as soon as auth exists. |
+| Spending caps | Anthropic dashboard hard limit (suggested $50/mo absolute panic limit). | One bad prompt loop from a reviewer can spend more than the rest of the month combined. |
+
+This is intentionally **not the production tier**. The intent is the smallest
+defensible shared deployment that lets reviewers exercise the agent themselves
+and produces real per-reviewer would-use-rate data.
+
+The tier-1 stack is **disposable** — when production AWS lands (tier 2), the
+WorkOS integration carries forward, the schema and code carry forward, but
+Vercel + Railway are wholesale replaced. Don't over-invest in tier-1 polish.
+
+### Tier 2: production North Star
+
+The full AWS landing zone described in the rest of this document: Aurora,
+LangGraph Cloud Plus, S3 prefix-scoped VFS with STS scoping + KMS, OTel
+end-to-end to Grafana Cloud, WorkOS SSO with audit logs, Sentry +
+CloudWatch, Modal sandbox, etc. This is what the codebase's *shape* targets;
+tier 1 is a deliberate shortcut while the wedge is being validated.
+
+---
+
 ## Component plans
 
 ### 1. Frontend — `apps/web`
