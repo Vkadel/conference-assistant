@@ -2,6 +2,11 @@
 
 Guidance for coding agents (Claude Code, Codex, Cursor, etc.) and humans working in this repo. `CLAUDE.md` is a symlink to this file — keep both in lockstep by editing `AGENTS.md`.
 
+> **Picking up mid-stream?** Read `docs/handoff-2026-05-18.md` (or the
+> latest `docs/handoff-*.md`) before this file. It carries the
+> session-fresh state — what shipped, what's queued, env state, and
+> known workarounds — that goes stale faster than AGENTS.md.
+
 ## Orientation
 
 **Confitt** (working name: `conference-assistant`) turns a conference attendee's raw artifacts — slide photos, voice memos, talk videos — plus agent-discovered external coverage into an **insight-first deck** organized around 2–3 themes the audience wouldn't reach from a single talk.
