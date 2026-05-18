@@ -10,5 +10,6 @@ allowBuilds:
   "@parcel/watcher": true
   esbuild: true
   less: false
+  msw: set this to true or false
   nx: true
   sharp: true
