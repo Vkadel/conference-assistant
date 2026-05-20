@@ -289,7 +289,7 @@ _IMAGE_PROMPT = (
     "Rules:\n"
     "- Stay faithful — do not invent details, numbers, or relationships "
     "not visible.\n"
-    "- For charts, prefer specific readings ('curve crosses 50%% around "
+    "- For charts, prefer specific readings ('curve crosses 50% around "
     "2024') over vague ones ('upward trend').\n"
     "- For diagrams, describe the relationships (arrows, hierarchy, "
     "feedback loops), not just the boxes."

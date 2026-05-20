@@ -14,7 +14,7 @@ from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_session
@@ -302,25 +302,54 @@ async def get_trajectory(
     REST-polling chat UI passes the highest seq it has so each poll is a
     cheap delta.
 
-    Cold-replay (`since=-1`) excludes `messages/partial`: each partial
-    contains the full accumulated message so far, so a 5k-token reply
-    writes ~500 progressively-larger rows. Final `messages/complete`
-    captures the same end state and `upsertBubble` is idempotent. Live
-    deltas (`since>=0`) keep returning partials so the typing-indicator
-    UX during an active turn is preserved.
+    Cold-replay (`since<0`) compacts `messages/partial`: each partial
+    holds the full accumulated text for its message id, so a 5k-token
+    reply writes hundreds of progressively-larger rows. We keep only the
+    highest-seq partial per message id (the "final" partial), which
+    carries the complete message. LangGraph never emits
+    `messages/complete` for AI text in our stream config (only for tool
+    messages), so we can't filter on that — see `transcripts.py`
+    `collapse_redundant_partials` for the matching server-side compaction.
+
+    Live deltas (`since>=0`) return every partial so the typing-indicator
+    UX during an active turn stays intact.
     """
     run = await session.get(AgentRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
 
-    stmt = (
-        select(AgentRunTranscript)
-        .where(AgentRunTranscript.run_id == run_id)
-        .where(AgentRunTranscript.seq > since)
-        .order_by(AgentRunTranscript.seq)
-    )
     if since < 0:
-        stmt = stmt.where(AgentRunTranscript.kind != "messages/partial")
+        # Cold-replay path: include all non-partial rows + one partial per
+        # message id (the highest seq). Subquery picks the survivor seqs;
+        # outer query loads those plus everything that isn't a partial.
+        # `payload_jsonb` is `json`; cast for the JSON path lookup. Guard
+        # with `jsonb_typeof` so a malformed row (data not an array) is
+        # ignored rather than crashing the route.
+        survivor_seqs = text("""
+            SELECT MAX(seq) AS seq
+            FROM agent_run_transcripts
+            WHERE run_id = CAST(:rid AS uuid)
+              AND kind = 'messages/partial'
+              AND jsonb_typeof((payload_jsonb::jsonb) -> 'data') = 'array'
+              AND (payload_jsonb::jsonb -> 'data' -> 0 ->> 'id') IS NOT NULL
+            GROUP BY (payload_jsonb::jsonb -> 'data' -> 0 ->> 'id')
+        """).bindparams(rid=str(run_id))
+        stmt = (
+            select(AgentRunTranscript)
+            .where(AgentRunTranscript.run_id == run_id)
+            .where(
+                (AgentRunTranscript.kind != "messages/partial")
+                | AgentRunTranscript.seq.in_(survivor_seqs)
+            )
+            .order_by(AgentRunTranscript.seq)
+        )
+    else:
+        stmt = (
+            select(AgentRunTranscript)
+            .where(AgentRunTranscript.run_id == run_id)
+            .where(AgentRunTranscript.seq > since)
+            .order_by(AgentRunTranscript.seq)
+        )
     rows = (await session.execute(stmt)).scalars().all()
     from ..encryption import decrypt_payload  # noqa: PLC0415  # local-only
 
