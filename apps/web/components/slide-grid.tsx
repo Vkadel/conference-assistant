@@ -475,24 +475,40 @@ function NotesEditor({
   const [draft, setDraft] = useState(slide.notes ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Optimistic state: holds the just-saved value until the parent's
+  // polling refresh (3s interval) catches up. Without this, the read
+  // view shows stale `slide.notes` for up to one poll cycle after save
+  // — looks like the save silently failed.
+  const [pending, setPending] = useState<{ value: string | null; updatedAt: string } | null>(null);
 
-  // Re-sync when the agent or another tab updates the underlying slide.
-  // We compare on slide.updated_at so an in-progress edit isn't clobbered
-  // by a polling refresh that returns the same notes value.
+  // Clear the optimistic value once the canonical slide reflects our
+  // save (or a newer change from elsewhere).
   useEffect(() => {
-    if (!editing) setDraft(slide.notes ?? "");
-  }, [slide.notes, slide.updated_at, editing]);
+    if (pending && slide.updated_at >= pending.updatedAt) {
+      setPending(null);
+    }
+  }, [slide.updated_at, pending]);
+
+  const canonicalNotes = pending ? pending.value : slide.notes;
+
+  // Re-sync the draft when the canonical value changes and the user
+  // isn't actively typing. Reading from `canonicalNotes` (not raw
+  // `slide.notes`) so a follow-up edit picks up the just-saved value.
+  useEffect(() => {
+    if (!editing) setDraft(canonicalNotes ?? "");
+  }, [canonicalNotes, editing]);
 
   async function save() {
     const next = draft.trim() === "" ? null : draft;
-    if ((slide.notes ?? null) === next) {
+    if ((canonicalNotes ?? null) === next) {
       setEditing(false);
       return;
     }
     setSaving(true);
     setError(null);
     try {
-      await updateSlide(projectId, slide.id, { notes: next });
+      const updated = await updateSlide(projectId, slide.id, { notes: next });
+      setPending({ value: next, updatedAt: updated.updated_at });
       setEditing(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -502,7 +518,7 @@ function NotesEditor({
   }
 
   function cancel() {
-    setDraft(slide.notes ?? "");
+    setDraft(canonicalNotes ?? "");
     setEditing(false);
   }
 
@@ -515,8 +531,8 @@ function NotesEditor({
           className="w-full text-left text-base leading-relaxed text-zinc-200 hover:text-zinc-100"
           title="Click to edit speaker notes"
         >
-          {slide.notes ? (
-            <p className="whitespace-pre-wrap">{slide.notes}</p>
+          {canonicalNotes ? (
+            <p className="whitespace-pre-wrap">{canonicalNotes}</p>
           ) : (
             <p className="italic text-zinc-500">No notes for this slide. Click to add some.</p>
           )}
@@ -533,7 +549,11 @@ function NotesEditor({
         className="block w-full border-t border-zinc-800 px-3 py-2 text-left text-[11px] italic text-zinc-400 hover:bg-zinc-950/60 hover:text-zinc-200"
         title="Click to edit speaker notes"
       >
-        {slide.notes ? slide.notes : <span className="text-zinc-600">+ add speaker notes</span>}
+        {canonicalNotes ? (
+          canonicalNotes
+        ) : (
+          <span className="text-zinc-600">+ add speaker notes</span>
+        )}
       </button>
     );
   }

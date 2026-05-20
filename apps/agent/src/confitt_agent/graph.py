@@ -69,8 +69,13 @@ def _build_checkpointer() -> Any | None:  # noqa: ANN401  # AsyncPostgresSaver t
     is AES-encrypted before hitting the DB. AGENTS.md mandates both
     pieces; this is the production-ready wiring.
 
-    The Postgres pool opens lazily on first checkpoint write, so importing
-    this module doesn't block on the DB.
+    Lifecycle: the wrapper class below opens the connection pool AND
+    calls `setup()` (which creates the checkpoint tables) on the first
+    async checkpoint method invocation. Without that, langgraph silently
+    falls back to its in-memory store because every checkpoint write
+    raises "the pool is not open" or "relation does not exist". The
+    lazy-on-first-use pattern is what fits langgraph dev's compile-at-
+    import lifecycle — there's no startup hook we could attach to.
     """
     conn_string = os.getenv("DATABASE_URL")
     if not conn_string:
@@ -82,12 +87,14 @@ def _build_checkpointer() -> Any | None:  # noqa: ANN401  # AsyncPostgresSaver t
     if conn_string.startswith("postgresql+asyncpg://"):
         conn_string = conn_string.replace("postgresql+asyncpg://", "postgresql://", 1)
 
+    import asyncio  # noqa: PLC0415
+
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver  # noqa: PLC0415
     from psycopg_pool import AsyncConnectionPool  # noqa: PLC0415
 
     pool = AsyncConnectionPool(
         conninfo=conn_string,
-        open=False,  # lazy — opens on first .acquire()
+        open=False,  # opened by _LazySetupSaver on first async call
         kwargs={"autocommit": True, "prepare_threshold": 0},
     )
 
@@ -104,7 +111,50 @@ def _build_checkpointer() -> Any | None:  # noqa: ANN401  # AsyncPostgresSaver t
     else:
         _log.info("checkpointer: postgres (encryption disabled — set LANGGRAPH_AES_KEY)")
 
-    return AsyncPostgresSaver(conn=pool, serde=serde)
+    class _LazySetupSaver(AsyncPostgresSaver):  # type: ignore[misc,valid-type]
+        """AsyncPostgresSaver that opens its pool + runs setup() once on demand.
+
+        langgraph dev compiles the graph at module import, which is too
+        early to run async DB work. This subclass intercepts every async
+        method and ensures (1) the underlying pool is open and (2) the
+        `checkpoint_*` tables exist before delegating. Setup is idempotent
+        (CREATE TABLE IF NOT EXISTS) and only runs once per process.
+        """
+
+        _setup_lock: asyncio.Lock = asyncio.Lock()
+        _setup_done: bool = False
+
+        async def _ensure_ready(self) -> None:
+            if self._setup_done:
+                return
+            async with self._setup_lock:
+                if self._setup_done:
+                    return
+                inner_pool = self.conn
+                if hasattr(inner_pool, "closed") and inner_pool.closed:
+                    await inner_pool.open()
+                await self.setup()
+                type(self)._setup_done = True
+                _log.info("checkpointer: pool open + tables verified")
+
+        async def aput(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            await self._ensure_ready()
+            return await super().aput(*args, **kwargs)
+
+        async def aput_writes(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            await self._ensure_ready()
+            return await super().aput_writes(*args, **kwargs)
+
+        async def aget_tuple(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            await self._ensure_ready()
+            return await super().aget_tuple(*args, **kwargs)
+
+        async def alist(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            await self._ensure_ready()
+            async for item in super().alist(*args, **kwargs):
+                yield item
+
+    return _LazySetupSaver(conn=pool, serde=serde)
 
 
 def _load_design_style_names() -> list[str]:

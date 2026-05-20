@@ -361,8 +361,12 @@ def _build_export_html(project_name: str, slides: list[tuple[DeckSlide, str]]) -
             f"</section>"
         )
     cards_html = "\n".join(cards_html_parts)
-    titles_json = json.dumps(titles)
-    notes_json = json.dumps(notes_per_slide)
+    # `</` escape: json.dumps leaves "</" intact, so a slide title or note
+    # containing `</script>` would close our wrapping <script> tag and
+    # enable stored-XSS if the deck is ever shared. Replacing it with the
+    # equivalent `<\/` JSON escape is the standard mitigation.
+    titles_json = json.dumps(titles).replace("</", "<\\/")
+    notes_json = json.dumps(notes_per_slide).replace("</", "<\\/")
     project_title = html.escape(project_name)
     script_body = _DECK_EXPORT_SCRIPT_TEMPLATE.replace("__TITLES__", titles_json).replace(
         "__NOTES__", notes_json
