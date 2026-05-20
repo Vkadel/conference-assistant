@@ -461,7 +461,16 @@ function SlideCard({
   );
 }
 
-function NotesEditor({ projectId, slide }: { projectId: string; slide: Slide }) {
+function NotesEditor({
+  projectId,
+  slide,
+  variant = "compact",
+}: {
+  projectId: string;
+  slide: Slide;
+  variant?: "compact" | "large";
+}) {
+  const isLarge = variant === "large";
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(slide.notes ?? "");
   const [saving, setSaving] = useState(false);
@@ -492,7 +501,31 @@ function NotesEditor({ projectId, slide }: { projectId: string; slide: Slide }) 
     }
   }
 
+  function cancel() {
+    setDraft(slide.notes ?? "");
+    setEditing(false);
+  }
+
   if (!editing) {
+    if (isLarge) {
+      return (
+        <button
+          type="button"
+          onClick={() => setEditing(true)}
+          className="w-full text-left text-base leading-relaxed text-zinc-200 hover:text-zinc-100"
+          title="Click to edit speaker notes"
+        >
+          {slide.notes ? (
+            <p className="whitespace-pre-wrap">{slide.notes}</p>
+          ) : (
+            <p className="italic text-zinc-500">No notes for this slide. Click to add some.</p>
+          )}
+          <span className="mt-3 inline-block text-[10px] uppercase tracking-wide text-zinc-600">
+            click to edit · ⌘/Ctrl+Enter to save
+          </span>
+        </button>
+      );
+    }
     return (
       <button
         type="button"
@@ -506,33 +539,37 @@ function NotesEditor({ projectId, slide }: { projectId: string; slide: Slide }) 
   }
 
   return (
-    <div className="border-t border-zinc-800 px-3 py-2">
+    <div className={isLarge ? "" : "border-t border-zinc-800 px-3 py-2"}>
       <textarea
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
-            setDraft(slide.notes ?? "");
-            setEditing(false);
+            cancel();
           } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
             void save();
           }
         }}
-        rows={3}
+        rows={isLarge ? 8 : 3}
         autoFocus
         placeholder="What does the presenter say when they reach this slide?"
-        className="block w-full resize-y rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-emerald-600 focus:outline-none"
+        className={
+          isLarge
+            ? "block w-full resize-y rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-base leading-relaxed text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-600 focus:outline-none"
+            : "block w-full resize-y rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-emerald-600 focus:outline-none"
+        }
       />
-      <div className="mt-1 flex items-center justify-between gap-2 text-[10px]">
-        <span className="text-zinc-600">Esc cancel · ⌘/Ctrl+Enter save · empty clears</span>
+      <div
+        className={`mt-2 flex items-center justify-between gap-2 ${
+          isLarge ? "text-[11px] text-zinc-500" : "text-[10px] text-zinc-600"
+        }`}
+      >
+        <span>Esc cancel · ⌘/Ctrl+Enter save · empty clears</span>
         <div className="flex gap-1.5">
           <button
             type="button"
-            onClick={() => {
-              setDraft(slide.notes ?? "");
-              setEditing(false);
-            }}
+            onClick={cancel}
             disabled={saving}
             className="rounded border border-zinc-700 px-2 py-0.5 text-zinc-300 hover:border-zinc-500 disabled:opacity-50"
           >
@@ -548,7 +585,9 @@ function NotesEditor({ projectId, slide }: { projectId: string; slide: Slide }) 
           </button>
         </div>
       </div>
-      {error && <p className="mt-1 text-[10px] text-red-400">{error}</p>}
+      {error && (
+        <p className={`mt-1 ${isLarge ? "text-[11px]" : "text-[10px]"} text-red-400`}>{error}</p>
+      )}
     </div>
   );
 }
@@ -575,10 +614,18 @@ function SlideModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Don't hijack typing in the notes editor (or any other input/textarea
+      // we might add to the modal later). Esc still closes from anywhere
+      // because the user expects it to.
+      const tag =
+        e.target && (e.target as HTMLElement).tagName
+          ? (e.target as HTMLElement).tagName.toUpperCase()
+          : "";
+      const isTyping = tag === "INPUT" || tag === "TEXTAREA";
       if (e.key === "Escape") onClose();
-      else if (e.key === "p" || e.key === "P") setPresenterMode((v) => !v);
-      else if (e.key === "ArrowLeft" && hasPrev) onNavigate("prev");
-      else if ((e.key === "ArrowRight" || e.key === " ") && hasNext) {
+      else if (!isTyping && (e.key === "p" || e.key === "P")) setPresenterMode((v) => !v);
+      else if (!isTyping && e.key === "ArrowLeft" && hasPrev) onNavigate("prev");
+      else if (!isTyping && (e.key === "ArrowRight" || e.key === " ") && hasNext) {
         e.preventDefault();
         onNavigate("next");
       }
@@ -662,17 +709,11 @@ function SlideModal({
               sandbox=""
               className="block h-full w-full bg-zinc-950"
             />
-            <aside className="flex flex-col overflow-y-auto border-l border-zinc-800 bg-zinc-950/60 p-6 text-base leading-relaxed text-zinc-200">
+            <aside className="flex flex-col overflow-y-auto border-l border-zinc-800 bg-zinc-950/60 p-6">
               <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-emerald-400">
                 Speaker Notes
               </h2>
-              {slide.notes ? (
-                <p className="whitespace-pre-wrap">{slide.notes}</p>
-              ) : (
-                <p className="italic text-zinc-500">
-                  No notes for this slide. Ask the agent to add some, or edit the slide directly.
-                </p>
-              )}
+              <NotesEditor projectId={projectId} slide={slide} variant="large" />
               <div className="mt-auto pt-4 text-[10px] text-zinc-600">
                 ← prev · → / space next · P toggle · Esc close
               </div>
@@ -687,11 +728,7 @@ function SlideModal({
               sandbox=""
               className="block h-full w-full flex-1 bg-zinc-950"
             />
-            {slide.notes && (
-              <p className="border-t border-zinc-800 px-4 py-2 text-xs italic text-zinc-400">
-                {slide.notes}
-              </p>
-            )}
+            <NotesEditor projectId={projectId} slide={slide} />
           </>
         )}
       </div>
