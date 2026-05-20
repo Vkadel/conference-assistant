@@ -52,14 +52,14 @@ test.describe("analysis edit + redo", () => {
     const initial = await analyzeArtifact(project.id, artifact.id, API_BASE);
     expect(initial.attempt_number).toBe(1);
     expect(initial.superseded_by).toBeNull();
-    const originalSlideTitle = initial.slide_title;
+    const originalCaption = initial.caption;
 
     // -- EDIT --
     const edited = await editImageAnalysis(
       project.id,
       initial.id,
       {
-        slide_title: "edited by playwright",
+        caption: "edited by playwright",
         user_notes: "this fixture is the synthetic title slide",
       },
       API_BASE,
@@ -67,7 +67,7 @@ test.describe("analysis edit + redo", () => {
     expect(edited.id).not.toBe(initial.id); // new row
     expect(edited.attempt_number).toBe(initial.attempt_number + 1);
     expect(edited.superseded_by).toBeNull();
-    expect(edited.slide_title).toBe("edited by playwright");
+    expect(edited.caption).toBe("edited by playwright");
     expect(edited.user_notes).toBe("this fixture is the synthetic title slide");
     expect(edited.reviewed_at).not.toBeNull();
 
@@ -97,8 +97,8 @@ test.describe("analysis edit + redo", () => {
     expect(afterRedo[0]!.attempt_number).toBe(3);
 
     // Real-Claude assertion is intentionally loose: we don't pin the
-    // exact slide_title the hint produces (model behavior drifts), only
+    // exact caption the hint produces (model behavior drifts), only
     // that the hint shaped the prompt and the run completed cleanly.
-    void originalSlideTitle; // marker for the "was different before redo" intent
+    void originalCaption; // marker for the "was different before redo" intent
   });
 });

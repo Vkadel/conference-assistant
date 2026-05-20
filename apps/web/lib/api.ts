@@ -2,6 +2,18 @@
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
+// ─── Public config (frontend-visible settings from /api/config) ─────────
+
+export type PublicConfig = {
+  max_photos_per_project: number;
+};
+
+export async function getPublicConfig(baseUrl: string = API_BASE): Promise<PublicConfig> {
+  const r = await fetch(`${baseUrl}/api/config`);
+  if (!r.ok) throw new Error(`GET config ${r.status}: ${await r.text()}`);
+  return (await r.json()) as PublicConfig;
+}
+
 // ─── Types (mirror the Pydantic schemas in apps/api/src/confitt_api/schemas) ─
 
 export type Health = {
@@ -156,12 +168,16 @@ export async function ingestYoutube(
 export async function ingestLocalPath(
   projectId: string,
   path: string,
+  opts: { stride?: number; limit?: number } = {},
   baseUrl: string = API_BASE,
 ): Promise<Artifact[]> {
+  const body: Record<string, unknown> = { path };
+  if (typeof opts.stride === "number" && opts.stride > 1) body.stride = opts.stride;
+  if (typeof opts.limit === "number" && opts.limit > 0) body.limit = opts.limit;
   const response = await fetch(`${baseUrl}/api/projects/${projectId}/ingest_local_path`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ path }),
+    body: JSON.stringify(body),
   });
   if (!response.ok) {
     const detail = await response.text();
@@ -214,7 +230,7 @@ export type ImageAnalysis = {
   run_id: string | null;
   attempt_number: number;
   raw_text: string;
-  slide_title: string | null;
+  caption: string | null;
   bullets: string[];
   layout: string;
   visual_summary: string;
@@ -231,7 +247,7 @@ export type ImageAnalysis = {
 
 export type ImageAnalysisEdit = {
   raw_text?: string;
-  slide_title?: string | null;
+  caption?: string | null;
   bullets?: string[];
   layout?: string;
   visual_summary?: string;
@@ -380,9 +396,200 @@ export async function runJudge(runId: string, baseUrl: string = API_BASE): Promi
 
 export async function getTrajectory(
   runId: string,
+  opts: { since?: number } = {},
   baseUrl: string = API_BASE,
 ): Promise<TrajectoryEvent[]> {
-  const r = await fetch(`${baseUrl}/api/admin/runs/${runId}/trajectory`);
+  const qs = typeof opts.since === "number" ? `?since=${opts.since}` : "";
+  const r = await fetch(`${baseUrl}/api/admin/runs/${runId}/trajectory${qs}`);
   if (!r.ok) throw new Error(`GET trajectory ${r.status}: ${await r.text()}`);
   return (await r.json()) as TrajectoryEvent[];
+}
+
+// ─── REST-polling run control (parallel to the SSE endpoints) ─────────────
+
+export type RunDetail = {
+  id: string;
+  project_id: string;
+  langgraph_thread_id: string;
+  status: "pending" | "running" | "succeeded" | "failed" | "cancelled" | "paused";
+  started_at: string;
+};
+
+export async function getRun(
+  projectId: string,
+  runId: string,
+  baseUrl: string = API_BASE,
+): Promise<RunDetail> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/runs/${runId}`);
+  if (!r.ok) throw new Error(`GET run ${r.status}: ${await r.text()}`);
+  return (await r.json()) as RunDetail;
+}
+
+export async function startRunAsync(
+  projectId: string,
+  runId: string,
+  baseUrl: string = API_BASE,
+): Promise<{ ok: boolean; run_id: string; langgraph_run_id: string }> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/runs/${runId}/start`, {
+    method: "POST",
+  });
+  if (!r.ok) throw new Error(`POST start ${r.status}: ${await r.text()}`);
+  return (await r.json()) as { ok: boolean; run_id: string; langgraph_run_id: string };
+}
+
+export async function resumeRunAsync(
+  projectId: string,
+  runId: string,
+  body: {
+    interrupt_id: string;
+    response: { accepted: number[]; rejected: number[]; edited: Record<string, string> };
+  },
+  baseUrl: string = API_BASE,
+): Promise<{ ok: boolean; run_id: string; langgraph_run_id: string }> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/runs/${runId}/resume-async`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error(`POST resume-async ${r.status}: ${await r.text()}`);
+  return (await r.json()) as { ok: boolean; run_id: string; langgraph_run_id: string };
+}
+
+export async function sendChatMessageAsync(
+  projectId: string,
+  runId: string,
+  content: string,
+  baseUrl: string = API_BASE,
+): Promise<{ ok: boolean; run_id: string; langgraph_run_id: string }> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/runs/${runId}/messages-async`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ content }),
+  });
+  if (!r.ok) throw new Error(`POST messages-async ${r.status}: ${await r.text()}`);
+  return (await r.json()) as { ok: boolean; run_id: string; langgraph_run_id: string };
+}
+
+// ─── Slides (chat-driven deck authoring) ─────────────────────────────────
+
+export type Slide = {
+  id: string;
+  project_id: string;
+  position: number;
+  vfs_path: string;
+  title: string;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type SlideWithContent = Slide & {
+  html_content: string;
+};
+
+export async function listSlides(projectId: string, baseUrl: string = API_BASE): Promise<Slide[]> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/slides`);
+  if (!r.ok) throw new Error(`GET slides ${r.status}: ${await r.text()}`);
+  return (await r.json()) as Slide[];
+}
+
+export async function getSlideContent(
+  projectId: string,
+  slideId: string,
+  baseUrl: string = API_BASE,
+): Promise<SlideWithContent> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/slides/${slideId}`);
+  if (!r.ok) throw new Error(`GET slide ${r.status}: ${await r.text()}`);
+  return (await r.json()) as SlideWithContent;
+}
+
+export function slideRenderUrl(
+  projectId: string,
+  slideId: string,
+  baseUrl: string = API_BASE,
+): string {
+  return `${baseUrl}/api/projects/${projectId}/slides/${slideId}/render`;
+}
+
+export async function updateSlide(
+  projectId: string,
+  slideId: string,
+  patch: { title?: string; notes?: string | null; html_content?: string; position?: number },
+  baseUrl: string = API_BASE,
+): Promise<Slide> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/slides/${slideId}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!r.ok) throw new Error(`PATCH slide ${r.status}: ${await r.text()}`);
+  return (await r.json()) as Slide;
+}
+
+/** URL for the standalone navigable deck export (single HTML file).
+ *
+ * `download=true` (default) sets Content-Disposition: attachment so a browser
+ * anchor with `download` saves to disk. Pass `download=false` to preview the
+ * deck inline in a new tab.
+ */
+export function deckExportUrl(
+  projectId: string,
+  opts: { download?: boolean } = {},
+  baseUrl: string = API_BASE,
+): string {
+  const download = opts.download ?? true;
+  return `${baseUrl}/api/projects/${projectId}/decks/export?download=${download}`;
+}
+
+/** URL for the zip bundle: deck.html + slides/ + images/ + metadata.json.
+ *
+ * Heavier than `deckExportUrl` (includes source JPEGs) but lets the user
+ * reuse the corpus + analyses without re-running OCR. See the bundle's
+ * README.md for the schema.
+ */
+export function deckBundleUrl(projectId: string, baseUrl: string = API_BASE): string {
+  return `${baseUrl}/api/projects/${projectId}/decks/export.zip`;
+}
+
+export async function reorderSlides(
+  projectId: string,
+  slideIds: string[],
+  baseUrl: string = API_BASE,
+): Promise<Slide[]> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/slides/reorder`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ slide_ids: slideIds }),
+  });
+  if (!r.ok) throw new Error(`POST reorder ${r.status}: ${await r.text()}`);
+  return (await r.json()) as Slide[];
+}
+
+// ─── Chat (continuing the LangGraph thread) ──────────────────────────────
+
+export function runChatMessageUrl(
+  projectId: string,
+  runId: string,
+  baseUrl: string = API_BASE,
+): string {
+  return `${baseUrl}/api/projects/${projectId}/runs/${runId}/messages`;
+}
+
+// ─── Runs (list, for resume-or-start decision on the project page) ───────
+
+export type RunSummary = {
+  id: string;
+  project_id: string;
+  status: string; // pending | running | succeeded | failed | cancelled
+  started_at: string;
+  finished_at: string | null;
+};
+
+export async function listRuns(
+  projectId: string,
+  baseUrl: string = API_BASE,
+): Promise<RunSummary[]> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/runs`);
+  if (!r.ok) throw new Error(`GET runs ${r.status}: ${await r.text()}`);
+  return (await r.json()) as RunSummary[];
 }

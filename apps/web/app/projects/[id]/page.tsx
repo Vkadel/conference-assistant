@@ -2,19 +2,34 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { use, useEffect, useState, type ReactNode } from "react";
+import { use, useCallback, useEffect, useState, type ReactNode } from "react";
 
 import { ArtifactUploader } from "../../../components/artifact-uploader";
-import { ImageCarouselPanel } from "../../../components/image-carousel-panel";
 import { VideoIngestPanel } from "../../../components/video-ingest-panel";
-import { createRun, getProject, type Project } from "../../../lib/api";
+import { createRun, getProject, listRuns, type Project, type RunSummary } from "../../../lib/api";
+
+const RUN_POLL_MS = 4000;
+const ACTIVE_STATUSES = new Set(["pending", "running"]);
 
 export default function ProjectPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const router = useRouter();
   const [project, setProject] = useState<Project | "loading" | "error">("loading");
+  const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [photosUploading, setPhotosUploading] = useState(false);
+  const [videosUploading, setVideosUploading] = useState(false);
+  const uploading = photosUploading || videosUploading;
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const refreshRuns = useCallback(async () => {
+    try {
+      const r = await listRuns(id);
+      setRuns(r);
+    } catch {
+      // Non-fatal — the runs poll is purely a UX hint.
+    }
+  }, [id]);
 
   useEffect(() => {
     getProject(id)
@@ -22,7 +37,17 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       .catch(() => setProject("error"));
   }, [id]);
 
-  async function startRun() {
+  useEffect(() => {
+    refreshRuns();
+    const t = setInterval(refreshRuns, RUN_POLL_MS);
+    return () => clearInterval(t);
+  }, [refreshRuns]);
+
+  const activeRun = runs.find((r) => ACTIVE_STATUSES.has(r.status));
+  const latestRun = runs[0] ?? null;
+  const resumableRun = activeRun ?? latestRun;
+
+  async function startChat() {
     setStarting(true);
     setError(null);
     try {
@@ -32,6 +57,11 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       setError(err instanceof Error ? err.message : String(err));
       setStarting(false);
     }
+  }
+
+  function resumeChat() {
+    if (!resumableRun) return;
+    router.push(`/projects/${id}/runs/${resumableRun.id}`);
   }
 
   return (
@@ -52,12 +82,12 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
             {project.audience_profile}
           </p>
 
-          <PhaseStepper current="extraction" />
+          <PhaseStepper current={resumableRun ? "extraction" : "extraction"} />
 
           <section className="mt-8">
             <h2 className="text-xs uppercase tracking-wider text-zinc-500">1. Drop images</h2>
             <div className="mt-3">
-              <ArtifactUploader projectId={id} />
+              <ArtifactUploader projectId={id} onUploadingChange={setPhotosUploading} />
             </div>
           </section>
 
@@ -68,45 +98,111 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
               want — each becomes a transcribable audio artifact alongside your photos.
             </p>
             <div className="mt-3">
-              <VideoIngestPanel projectId={id} />
+              <VideoIngestPanel projectId={id} onUploadingChange={setVideosUploading} />
             </div>
           </section>
 
           <section className="mt-10">
-            <h2 className="text-xs uppercase tracking-wider text-zinc-500">3. Start extraction</h2>
+            <h2 className="text-xs uppercase tracking-wider text-zinc-500">
+              3. Build deck (chat with the agent)
+            </h2>
             <p className="mt-2 text-sm text-zinc-400">
-              The agent analyzes each image (text + visual content). Results appear in the carousel
-              below as they complete — edit notes or redo any image with a hint, then proceed to
-              search and synthesis.
+              When uploads are done, start a chat to build the deck. The agent analyzes every image
+              and audio file, then walks you through slide-by-slide authoring — ask for a skeleton
+              proposal or describe what you want directly. The chat persists; close the tab and come
+              back to the same URL to continue.
             </p>
-            {error && (
-              <div className="mt-3 rounded border border-red-700 bg-red-950 px-3 py-2 font-mono text-xs text-red-300">
-                {error}
-              </div>
-            )}
-            <button
-              onClick={startRun}
-              disabled={starting}
-              className="mt-3 rounded bg-emerald-500 px-4 py-2 font-medium text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {starting ? "starting…" : "Start agent run"}
-            </button>
-          </section>
 
-          <section className="mt-10">
-            <h2 className="text-xs uppercase tracking-wider text-zinc-500">4. Images</h2>
-            <p className="mt-2 text-sm text-zinc-400">
-              Thumbnails appear as soon as upload completes. Each card shows the structured analysis
-              once extraction finishes. Use 🗑 to remove an image uploaded by mistake, ✏️ to edit an
-              analysis, ↻ to redo it with a correction hint.
-            </p>
-            <div className="mt-4">
-              <ImageCarouselPanel projectId={id} />
+            <div className="mt-4 flex flex-col gap-3">
+              {error && (
+                <div className="rounded border border-red-700 bg-red-950 px-3 py-2 font-mono text-xs text-red-300">
+                  {error}
+                </div>
+              )}
+
+              {uploading && (
+                <p className="text-xs text-amber-300">
+                  Waiting for{" "}
+                  {photosUploading && videosUploading
+                    ? "photo uploads and YouTube downloads"
+                    : photosUploading
+                      ? "photo uploads"
+                      : "YouTube downloads"}{" "}
+                  to finish — the chat stays locked until every artifact is in the project.
+                </p>
+              )}
+
+              {resumableRun ? (
+                <ResumeBlock
+                  run={resumableRun}
+                  active={!!activeRun}
+                  onResume={resumeChat}
+                  disabled={starting || uploading}
+                />
+              ) : (
+                <button
+                  onClick={startChat}
+                  disabled={starting || uploading}
+                  className="w-fit rounded bg-emerald-500 px-4 py-2 text-sm font-medium text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  title={
+                    uploading
+                      ? "Wait for uploads to finish"
+                      : "Open chat and start building the deck"
+                  }
+                >
+                  {starting ? "Starting…" : "Start chat"}
+                </button>
+              )}
             </div>
           </section>
         </>
       )}
     </main>
+  );
+}
+
+function ResumeBlock({
+  run,
+  active,
+  onResume,
+  disabled,
+}: {
+  run: RunSummary;
+  active: boolean;
+  onResume: () => void;
+  disabled: boolean;
+}) {
+  const label = active ? "Resume chat" : "Reopen last chat";
+  const badge = active ? (
+    <span className="rounded border border-emerald-700 bg-emerald-950/40 px-1.5 py-0.5 text-[10px] uppercase text-emerald-300">
+      {run.status}
+    </span>
+  ) : (
+    <span className="rounded border border-zinc-700 px-1.5 py-0.5 text-[10px] uppercase text-zinc-500">
+      {run.status}
+    </span>
+  );
+  return (
+    <div className="rounded border border-zinc-800 bg-zinc-900 p-3">
+      <div className="flex items-center gap-2 text-xs text-zinc-400">
+        {badge}
+        <span className="font-mono">{run.id.slice(0, 8)}</span>
+        <span className="text-zinc-600">·</span>
+        <span>started {new Date(run.started_at).toLocaleString()}</span>
+      </div>
+      <p className="mt-2 text-xs text-zinc-400">
+        {active
+          ? "There's already an active chat for this project. Open it to continue — starting a second one would run ETL twice against the same photos."
+          : "A previous chat exists. Reopen it to continue editing the deck. Slides persist across sessions."}
+      </p>
+      <button
+        onClick={onResume}
+        disabled={disabled}
+        className="mt-3 rounded bg-emerald-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {label} →
+      </button>
+    </div>
   );
 }
 

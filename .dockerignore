@@ -1,0 +1,42 @@
+# Build artifacts + dev caches — never ship to container builds.
+.venv/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/node_modules/
+**/.next/
+**/.turbo/
+**/dist/
+**/build/
+
+# Local-only state that would bloat images or leak secrets.
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+logs/
+vfs/
+apps/api/vfs/
+apps/web/e2e/playwright-report/
+apps/web/test-results/
+
+# The design-styles catalog is re-fetched inside the build via the
+# `design-styles` stage in apps/api/Dockerfile, so don't ship the
+# host's locally-synced copy (would race with the build-stage fetch).
+design-styles/
+
+# Same story for the embedding model — the `embedding-model` build
+# stage downloads it fresh. Shipping the host copy would balloon the
+# context to ~420 MB.
+models/
+
+# Git internals + IDE configs (not used by container builds).
+.git/
+.github/
+.idea/
+.vscode/
+.claude/

@@ -8,6 +8,7 @@ not the agent itself.
 
 from __future__ import annotations
 
+import io
 from collections.abc import AsyncIterator
 from typing import Any
 from uuid import uuid4
@@ -16,6 +17,15 @@ import httpx
 import pytest
 from confitt_api.db import engine
 from confitt_api.main import app
+from PIL import Image
+
+
+def _tiny_jpeg() -> bytes:
+    """1x1 black JPEG — valid bytes for Pillow's decoder."""
+    out = io.BytesIO()
+    Image.new("RGB", (1, 1), color=(0, 0, 0)).save(out, format="JPEG")
+    return out.getvalue()
+
 
 pytestmark = pytest.mark.integration
 
@@ -121,7 +131,7 @@ async def test_interrupt_then_resume_roundtrip() -> None:
         assert r.status_code == 201, r.text
         project_id = r.json()["id"]
 
-        files = {"file": ("dummy.jpg", b"\xff\xd8\xffjpegplaceholder", "image/jpeg")}
+        files = {"file": ("dummy.jpg", _tiny_jpeg(), "image/jpeg")}
         r = await client.post(f"/api/projects/{project_id}/artifacts", files=files)
         assert r.status_code == 201
 

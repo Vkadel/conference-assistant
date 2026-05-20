@@ -1,81 +1,192 @@
-"""Thin httpx client for posting persistence data from the agent to the API.
+"""Thin httpx client for calling the API from the agent.
 
-Used by host tools like `analyze_image` to write structured results
-(image analyses, search hits) into the API's tables so the UI can render
-partial state via the carousel/grid even while the agent run is still in
-flight.
+After the ETL refactor, the agent's only API interaction is via
+`DeterministicETLMiddleware`, which calls these endpoints once at run
+start to trigger server-side image analysis + audio transcription.
 
-Keeps timeouts short and failures non-fatal — if the API is down, the
-agent still returns the analysis to its sub-agent (so the run can
-proceed), but the row won't be persisted. Logged via the caller.
+The old `persist_image_analysis` / `project_id_from_vfs_path` helpers
+were retired alongside the `analyze_image` and `transcribe_audio` host
+tools — the API now owns the full ETL lifecycle (compute + persist),
+and the agent just consumes results from state.
 """
 
-import re
 from typing import Any
 
 import httpx
 
 from .config import get_settings
 
-_HTTP_TIMEOUT_S = 10.0
-
-# `dev-user/<uuid>/photos/<sha256>.jpg` — capture the second path segment.
-_PROJECT_ID_FROM_VFS_PATH = re.compile(
-    r"^[^/]+/(?P<project_id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/"
-)
+# Long-ish because vision calls can stretch under the Anthropic rate
+# limiter; the middleware caps wall-clock via Semaphore-gated concurrency
+# instead of per-call timeout.
+_ETL_HTTP_TIMEOUT_S = 300.0
 
 
-def project_id_from_vfs_path(vfs_path: str) -> str | None:
-    """Extract the project UUID from a VFS path.
+async def analyze_artifact_via_api(project_id: str, artifact_id: str) -> dict[str, Any]:
+    """POST /artifacts/{id}/analyze — return the created ImageAnalysis row.
 
-    The API stores artifacts under `{user_id}/{project_id}/photos/{sha}.jpg`
-    so the project_id is the second path segment. Returns None if the
-    path doesn't match the expected shape (caller can skip persistence).
-    """
-    match = _PROJECT_ID_FROM_VFS_PATH.match(vfs_path)
-    return match.group("project_id") if match else None
-
-
-async def persist_image_analysis(
-    project_id: str,
-    vfs_path: str,
-    analysis: dict[str, Any],
-    *,
-    run_id: str | None = None,
-    user_correction_hint: str | None = None,
-) -> dict[str, Any] | None:
-    """POST one image analysis to the API. Returns the created row, or None on failure.
-
-    Failure modes (network down, API down, 4xx/5xx) are swallowed and
-    returned as None so the agent loop keeps running — the analysis is
-    still returned to the calling sub-agent.
+    Used by the ETL middleware in place of the LLM-driven `analyze_image`
+    tool. Raises `httpx.HTTPError` on failure — the middleware logs and
+    skips rather than failing the whole run.
     """
     settings = get_settings()
-    url = f"{settings.api_base_url}/api/projects/{project_id}/image_analyses"
-    body: dict[str, Any] = {
-        "vfs_path": vfs_path,
-        "raw_text": analysis.get("raw_text", ""),
-        "slide_title": analysis.get("slide_title"),
-        "bullets": analysis.get("bullets") or [],
-        "layout": analysis.get("layout") or "mixed",
-        "visual_summary": analysis.get("visual_summary") or "",
-        "chart_or_diagram": analysis.get("chart_or_diagram"),
-        "emphasis": analysis.get("emphasis") or [],
-        "confidence_low_high": bool(analysis.get("confidence_low_high", True)),
-    }
-    if run_id:
-        body["run_id"] = run_id
-    if user_correction_hint:
-        body["user_correction_hint"] = user_correction_hint
+    url = f"{settings.api_base_url}/api/projects/{project_id}/artifacts/{artifact_id}/analyze"
+    async with httpx.AsyncClient(timeout=_ETL_HTTP_TIMEOUT_S) as client:
+        response = await client.post(url)
+        response.raise_for_status()
+        parsed: dict[str, Any] = response.json()
+        return parsed
 
-    try:
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_S) as client:
-            response = await client.post(url, json=body)
-            response.raise_for_status()
-            parsed: dict[str, Any] = response.json()
-            return parsed
-    except (httpx.HTTPError, ValueError):
-        # Non-fatal: log via stderr and keep going. The sub-agent still
-        # receives the analysis result, so the run can complete; the row
-        # just won't show up in the carousel.
-        return None
+
+async def transcribe_artifact_via_api(project_id: str, artifact_id: str) -> dict[str, Any]:
+    """POST /artifacts/{id}/transcribe — return `{segments, language}`.
+
+    Idempotent on the API side: a second call returns the cached transcript
+    from `artifact.source_jsonb.transcript` rather than re-running Whisper.
+    """
+    settings = get_settings()
+    url = f"{settings.api_base_url}/api/projects/{project_id}/artifacts/{artifact_id}/transcribe"
+    async with httpx.AsyncClient(timeout=_ETL_HTTP_TIMEOUT_S) as client:
+        response = await client.post(url)
+        response.raise_for_status()
+        parsed: dict[str, Any] = response.json()
+        return parsed
+
+
+# ─── Slide CRUD (called by the chat orchestrator's slide tools) ────────────
+
+
+_SLIDE_HTTP_TIMEOUT_S = 30.0
+
+
+def _slides_url(project_id: str, suffix: str = "") -> str:
+    return f"{get_settings().api_base_url}/api/projects/{project_id}/slides{suffix}"
+
+
+async def list_slides_via_api(project_id: str) -> list[dict[str, Any]]:
+    """GET /slides — ordered list of slide metadata (no HTML bodies)."""
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.get(_slides_url(project_id))
+        response.raise_for_status()
+        parsed: list[dict[str, Any]] = response.json()
+        return parsed
+
+
+async def get_slide_via_api(project_id: str, slide_id: str) -> dict[str, Any]:
+    """GET /slides/{id} — full metadata + HTML body."""
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.get(_slides_url(project_id, f"/{slide_id}"))
+        response.raise_for_status()
+        parsed: dict[str, Any] = response.json()
+        return parsed
+
+
+async def create_slide_via_api(
+    project_id: str,
+    *,
+    title: str,
+    html_content: str,
+    position: float | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """POST /slides — create a new slide; returns the created metadata row."""
+    body: dict[str, Any] = {"title": title, "html_content": html_content}
+    if position is not None:
+        body["position"] = position
+    if notes is not None:
+        body["notes"] = notes
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.post(_slides_url(project_id), json=body)
+        response.raise_for_status()
+        parsed: dict[str, Any] = response.json()
+        return parsed
+
+
+async def update_slide_via_api(
+    project_id: str,
+    slide_id: str,
+    *,
+    title: str | None = None,
+    html_content: str | None = None,
+    position: float | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """PATCH /slides/{id} — patch any subset of fields."""
+    body: dict[str, Any] = {}
+    if title is not None:
+        body["title"] = title
+    if html_content is not None:
+        body["html_content"] = html_content
+    if position is not None:
+        body["position"] = position
+    if notes is not None:
+        body["notes"] = notes
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.patch(_slides_url(project_id, f"/{slide_id}"), json=body)
+        response.raise_for_status()
+        parsed: dict[str, Any] = response.json()
+        return parsed
+
+
+async def delete_slide_via_api(project_id: str, slide_id: str) -> None:
+    """DELETE /slides/{id} — remove the row and the HTML file."""
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.delete(_slides_url(project_id, f"/{slide_id}"))
+        response.raise_for_status()
+
+
+async def reorder_slides_via_api(project_id: str, slide_ids: list[str]) -> list[dict[str, Any]]:
+    """POST /slides/reorder — bulk reorder; returns the new ordered list."""
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.post(
+            _slides_url(project_id, "/reorder"),
+            json={"slide_ids": slide_ids},
+        )
+        response.raise_for_status()
+        parsed: list[dict[str, Any]] = response.json()
+        return parsed
+
+
+# ─── Design styles (filesystem-backed catalog on the API side) ────────────
+
+
+async def list_design_styles_via_api() -> list[dict[str, Any]]:
+    """GET /api/design-styles — catalog summaries (name + description)."""
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.get(f"{get_settings().api_base_url}/api/design-styles")
+        response.raise_for_status()
+        parsed: list[dict[str, Any]] = response.json()
+        return parsed
+
+
+async def get_design_style_via_api(name: str) -> str | None:
+    """GET /api/design-styles/{name} — full DESIGN.md content, None on 404."""
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.get(f"{get_settings().api_base_url}/api/design-styles/{name}")
+        if response.status_code == httpx.codes.NOT_FOUND:
+            return None
+        response.raise_for_status()
+        return response.text
+
+
+# ─── Semantic search over the project's image analyses ────────────────────
+
+
+async def search_image_analyses_via_api(
+    project_id: str,
+    query: str,
+    k: int = 5,
+) -> list[dict[str, Any]]:
+    """POST /api/projects/{pid}/image_analyses/search — top-k by cosine.
+
+    Returns hits as `[{analysis_id, artifact_id, caption, visual_summary,
+    score}, ...]`. The first call after a fresh process start pays the
+    bge-base load cost (~5 s on MPS, ~10 s on CPU); subsequent calls are
+    fast (<100 ms).
+    """
+    url = f"{get_settings().api_base_url}/api/projects/{project_id}/image_analyses/search"
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.post(url, json={"query": query, "k": k})
+        response.raise_for_status()
+        parsed: list[dict[str, Any]] = response.json()
+        return parsed

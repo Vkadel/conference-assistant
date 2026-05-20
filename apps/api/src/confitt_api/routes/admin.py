@@ -294,31 +294,51 @@ def _summarize_event(payload: dict[str, Any]) -> str:
 async def get_trajectory(
     run_id: UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
+    since: int = -1,
 ) -> list[TrajectoryEvent]:
-    """Return the run's transcript events shaped for the replay panel."""
+    """Return the run's transcript events shaped for the replay panel.
+
+    `since` (query, default -1) returns only rows with `seq > since`. The
+    REST-polling chat UI passes the highest seq it has so each poll is a
+    cheap delta.
+
+    Cold-replay (`since=-1`) excludes `messages/partial`: each partial
+    contains the full accumulated message so far, so a 5k-token reply
+    writes ~500 progressively-larger rows. Final `messages/complete`
+    captures the same end state and `upsertBubble` is idempotent. Live
+    deltas (`since>=0`) keep returning partials so the typing-indicator
+    UX during an active turn is preserved.
+    """
     run = await session.get(AgentRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
 
-    rows = (
-        (
-            await session.execute(
-                select(AgentRunTranscript)
-                .where(AgentRunTranscript.run_id == run_id)
-                .order_by(AgentRunTranscript.seq)
+    stmt = (
+        select(AgentRunTranscript)
+        .where(AgentRunTranscript.run_id == run_id)
+        .where(AgentRunTranscript.seq > since)
+        .order_by(AgentRunTranscript.seq)
+    )
+    if since < 0:
+        stmt = stmt.where(AgentRunTranscript.kind != "messages/partial")
+    rows = (await session.execute(stmt)).scalars().all()
+    from ..encryption import decrypt_payload  # noqa: PLC0415  # local-only
+
+    out: list[TrajectoryEvent] = []
+    for row in rows:
+        # Decrypt transparently. Mixed-mode safe: rows from before the
+        # encryption key was set come through as-is; rows written under a
+        # key get plaintext-restored here. Errors (wrong key, corrupt row)
+        # raise loudly rather than silently surfacing ciphertext.
+        payload = decrypt_payload(row.payload_jsonb)
+        out.append(
+            TrajectoryEvent(
+                seq=row.seq,
+                ts=row.ts,
+                kind=row.kind,
+                source=row.source,
+                summary=_summarize_event(payload),
+                payload_jsonb=payload,
             )
         )
-        .scalars()
-        .all()
-    )
-    return [
-        TrajectoryEvent(
-            seq=row.seq,
-            ts=row.ts,
-            kind=row.kind,
-            source=row.source,
-            summary=_summarize_event(row.payload_jsonb),
-            payload_jsonb=row.payload_jsonb,
-        )
-        for row in rows
-    ]
+    return out

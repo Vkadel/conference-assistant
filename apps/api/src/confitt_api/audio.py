@@ -6,10 +6,22 @@ Uses `imageio-ffmpeg` so we don't depend on a system-wide ffmpeg install.
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import imageio_ffmpeg  # type: ignore[import-untyped]  # imageio-ffmpeg ships no stubs
+from langsmith import traceable
 
 
+def _extract_audio_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
+    """Strip raw video bytes from LangSmith inputs; keep only the byte length."""
+    return {"byte_size_in": len(inputs.get("video_bytes", b""))}
+
+
+@traceable(
+    run_type="tool",
+    name="ingest.extract_audio_to_wav",
+    process_inputs=_extract_audio_inputs,
+)
 def extract_audio_to_wav(video_bytes: bytes) -> bytes:
     """Run ffmpeg over `video_bytes`; return 16 kHz mono WAV bytes.
 

@@ -17,11 +17,28 @@ import { deleteArtifact, ingestYoutube, listArtifacts, type Artifact } from "../
  */
 const POLL_MS = 4000;
 
-export function VideoIngestPanel({ projectId }: { projectId: string }) {
+export function VideoIngestPanel({
+  projectId,
+  onUploadingChange,
+}: {
+  projectId: string;
+  /**
+   * Notify the parent when a YouTube ingest is in flight. The project
+   * page combines this with the photo-uploader signal so "Start chat"
+   * stays locked until every artifact is settled — a YouTube download
+   * can take 30+ seconds for audio extraction and we don't want the
+   * agent to kick off ETL against a half-ingested artifact list.
+   */
+  onUploadingChange?: (uploading: boolean) => void;
+}) {
   const [url, setUrl] = useState("");
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
+
+  useEffect(() => {
+    onUploadingChange?.(adding);
+  }, [adding, onUploadingChange]);
 
   const refresh = useCallback(async () => {
     try {

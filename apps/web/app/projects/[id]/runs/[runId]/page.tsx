@@ -1,24 +1,32 @@
 "use client";
 
 import Link from "next/link";
-import { use } from "react";
+import { use, useState } from "react";
 
-import { ChatStream } from "../../../../../components/chat-stream";
+import { ChatPane } from "../../../../../components/chat-pane";
+import { SlideGrid } from "../../../../../components/slide-grid";
 
 export default function RunPage({ params }: { params: Promise<{ id: string; runId: string }> }) {
   const { id, runId } = use(params);
+  const [slideRefreshSignal, setSlideRefreshSignal] = useState(0);
 
   return (
-    <main className="mx-auto max-w-3xl px-4 py-10">
-      <Link href={`/projects/${id}`} className="text-xs text-zinc-500 hover:text-zinc-300">
-        ← Back to project
-      </Link>
+    <main className="flex h-screen flex-col">
+      <header className="flex items-center gap-3 border-b border-zinc-900 px-4 py-2 text-xs">
+        <Link href={`/projects/${id}`} className="text-zinc-500 hover:text-zinc-300">
+          ← Back to project
+        </Link>
+        <span className="text-zinc-700">·</span>
+        <span className="font-mono text-zinc-500">run {runId.slice(0, 8)}</span>
+      </header>
 
-      <h1 className="mt-4 text-2xl font-semibold tracking-tight">Agent run</h1>
-      <p className="mt-1 font-mono text-xs text-zinc-500">{runId}</p>
-
-      <div className="mt-8">
-        <ChatStream projectId={id} runId={runId} />
+      <div className="grid flex-1 grid-cols-1 gap-4 overflow-hidden px-4 py-4 md:grid-cols-2">
+        <ChatPane
+          projectId={id}
+          runId={runId}
+          onAgentTurnComplete={() => setSlideRefreshSignal((n) => n + 1)}
+        />
+        <SlideGrid projectId={id} refreshSignal={slideRefreshSignal} />
       </div>
     </main>
   );

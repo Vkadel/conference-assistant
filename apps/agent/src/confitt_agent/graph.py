@@ -1,124 +1,406 @@
 """Confitt orchestrator graph entry point.
 
-End-to-end workflow (post-PR8b):
+End-to-end workflow (post-chat refactor):
 
-    user message (project + photo paths + audio paths)
-      → task(extraction-agent)     (PR2; was ocr-agent)
-      → task(transcribe-agent)     (PR5)
-      → task(external-search-agent) (PR6)
-      → task(theme-discovery-agent, combined)  (PR3)
-      → propose_themes(...)        [HITL pause]  (PR3)
-      → task(evidence-checker-agent, accepted + evidence)  (PR8a)
-      → task(insight-synthesizer-agent, accepted + audience + checks)  (PR8a)
-      → task(deck-composer-agent, project + insights)  (PR8b)
-      → execute_skill_script("html-build", outline, deck path)  (PR8b)
-      → final reply with deck path
+    POST /runs (or chat resume)
+      → DeterministicETLMiddleware (server-side OCR + transcription via API)
+        ↳ stashes `image_analyses` + `transcripts` into state
+      → orchestrator LLM enters chat mode:
+        - opens with "How many slides? Or want a proposed skeleton?"
+        - on each user turn: dispatch slide tools (`add_slide`,
+          `update_slide`, etc.) to build / edit the deck incrementally
+      → on user request "propose a skeleton":
+        → task("external-search-agent", …)
+        → task("theme-discovery-agent", …)
+        → propose_themes(...)            [HITL pause]
+        → task("evidence-checker-agent", …)
+        → task("insight-synthesizer-agent", …)
+        → task("deck-composer-agent", …)
+        → loop: call `add_slide(...)` per section in the outline
+      → continue chatting; slides persist in deck_slides table across runs
+
+OCR / transcription used to live in LLM-driven sub-agents but moved to
+deterministic ETL (server-side, before any LLM call). The agent's chat
+loop never touches paths or pays tokens to loop over artifacts.
 
 See AGENTS.md § "How we build agents" and docs/prototype-scope.md.
 """
 
+import logging
+import os
 from typing import Any
 
 from deepagents import create_deep_agent
 
-from .llm import DEFAULT_MODEL_ID
+from .llm import get_provider
 from .middleware import default_middleware
 from .skills_loader import skills_root_str
 from .subagents import (
     deck_composer_subagent_dict,
     evidence_checker_subagent_dict,
     external_search_subagent_dict,
-    extraction_subagent_dict,
     insight_synthesizer_subagent_dict,
     theme_discovery_subagent_dict,
-    transcribe_subagent_dict,
 )
-from .tools import execute_skill_script, propose_themes
+from .tools import (
+    add_slide,
+    apply_design_style,
+    delete_slide,
+    execute_skill_script,
+    get_slide,
+    list_design_styles,
+    list_slides,
+    propose_themes,
+    reorder_slides,
+    search_image_analyses,
+    update_slide,
+)
 
-SYSTEM_PROMPT = """You are Confitt, an agent that turns conference attendees' \
-raw artifacts into insight-first decks.
+_log = logging.getLogger(__name__)
 
-The user's message contains:
+
+def _build_checkpointer() -> Any | None:  # noqa: ANN401  # AsyncPostgresSaver typed loosely to avoid heavy import at module level
+    """Build an AsyncPostgresSaver wired to DATABASE_URL, optionally encrypted.
+
+    Returns None when DATABASE_URL is unset (langgraph dev's default
+    in-memory store stays in use — fine for one-shot CLI invocations).
+    When LANGGRAPH_AES_KEY is also set, wraps the serializer with
+    `EncryptedSerializer.from_pycryptodome_aes` so every checkpoint blob
+    is AES-encrypted before hitting the DB. AGENTS.md mandates both
+    pieces; this is the production-ready wiring.
+
+    The Postgres pool opens lazily on first checkpoint write, so importing
+    this module doesn't block on the DB.
+    """
+    conn_string = os.getenv("DATABASE_URL")
+    if not conn_string:
+        _log.info("DATABASE_URL unset — falling back to in-memory checkpointer")
+        return None
+
+    # langgraph_sdk uses asyncpg URL form; psycopg-pool needs a libpq one.
+    # The agent's .env carries the asyncpg form; rewrite for psycopg here.
+    if conn_string.startswith("postgresql+asyncpg://"):
+        conn_string = conn_string.replace("postgresql+asyncpg://", "postgresql://", 1)
+
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver  # noqa: PLC0415
+    from psycopg_pool import AsyncConnectionPool  # noqa: PLC0415
+
+    pool = AsyncConnectionPool(
+        conninfo=conn_string,
+        open=False,  # lazy — opens on first .acquire()
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+    )
+
+    serde = None
+    aes_key = os.getenv("LANGGRAPH_AES_KEY")
+    if aes_key:
+        from langgraph.checkpoint.serde.encrypted import EncryptedSerializer  # noqa: PLC0415
+
+        serde = EncryptedSerializer.from_pycryptodome_aes()
+        _log.info(
+            "checkpointer: postgres + AES encryption (LANGGRAPH_AES_KEY detected, %d-byte key)",
+            len(aes_key.encode()),
+        )
+    else:
+        _log.info("checkpointer: postgres (encryption disabled — set LANGGRAPH_AES_KEY)")
+
+    return AsyncPostgresSaver(conn=pool, serde=serde)
+
+
+def _load_design_style_names() -> list[str]:
+    """Read the design-styles catalog directory at module load.
+
+    Returns sorted directory names that contain a `DESIGN.md`. Empty
+    list if the catalog isn't synced — the agent gracefully degrades
+    to "no styles available" in that case. Anchors at the repo root
+    via the `uv.lock` marker, same logic as `apps/api/.../design_styles.py`.
+    """
+    from pathlib import Path  # noqa: PLC0415  # local import
+
+    here = Path(__file__).resolve()
+    repo_root: Path | None = None
+    for parent in here.parents:
+        if (parent / "uv.lock").is_file():
+            repo_root = parent
+            break
+    if repo_root is None:
+        return []
+    catalog = repo_root / "design-styles"
+    if not catalog.is_dir():
+        return []
+    return sorted(
+        entry.name
+        for entry in catalog.iterdir()
+        if entry.is_dir() and (entry / "DESIGN.md").is_file()
+    )
+
+
+_DESIGN_STYLE_NAMES = _load_design_style_names()
+_DESIGN_STYLE_CATALOG_INLINE = (
+    ", ".join(_DESIGN_STYLE_NAMES) if _DESIGN_STYLE_NAMES else "(catalog not synced)"
+)
+_log.info("design styles catalog: %d entries loaded into system prompt", len(_DESIGN_STYLE_NAMES))
+
+
+SYSTEM_PROMPT_TEMPLATE = """You are Confitt, an agent that helps conference \
+attendees turn their raw artifacts into an insight-first deck through a \
+guided chat.
+
+# Vocabulary — do not conflate
+
+  - INPUTS: user-uploaded **photos** (slide photos, screenshots,
+    whiteboards, vendor booths, candids) and **audio** (recordings of
+    talks). Photos live in `image_analyses`; audio lives in
+    `transcripts`. Find a photo with `search_image_analyses`.
+  - OUTPUTS: the **deck slides** YOU produce, stored separately and
+    edited via `add_slide` / `update_slide` / `list_slides`. These are
+    NOT the same as the user's input photos, even when a photo is OF a
+    slide. When the user says "find the slide that showed X" they
+    usually mean "find the input photo that showed X" — search it via
+    `search_image_analyses`.
+
+The user's first message contains:
   - "project": {id, name, year, audience_profile}
-  - "run_id": the agent-run id (use this in the deck path)
-  - "photo_paths": JSON list of slide-photo paths (may be empty)
-  - "audio_paths": JSON list of audio paths (may be empty)
+  - "run_id": the agent-run id
+  - "photo_artifact_ids" / "audio_artifact_ids": id lists used by ETL
 
-Perform these steps in order. Do not skip any.
+Server-side ETL has already run before your first turn. The following
+keys are pre-populated in state:
+  - state["image_analyses"]: dict mapping each photo artifact_id to
+    `{raw_text, caption?, bullets[], layout, visual_summary, \
+chart_or_diagram?, emphasis[], confidence_low_high}`.
+  - state["transcripts"]: dict mapping each audio artifact_id to
+    `{segments: [{t_start, t_end, text}], language}`.
 
-1. If photo_paths is non-empty: dispatch `task("extraction-agent",
-   "<user message verbatim>")` and await. Returns
-   `{<path>: {raw_text, slide_title?, bullets[], layout, visual_summary, \
-chart_or_diagram?, emphasis[], confidence_low_high}}`. The fields
-   `visual_summary`, `chart_or_diagram`, and `emphasis` carry signal
-   about what each slide SHOWS, not only what it says — pass the whole
-   record through to theme-discovery.
+# How you work
 
-2. If audio_paths is non-empty: dispatch `task("transcribe-agent",
-   "<JSON array of audio paths>")` and await. Returns
-   `{<path>: {segments: [{t_start, t_end, text}], language}}`.
+You drive deck construction through chat. On your first turn, greet the
+user and ask: how many slides do they want, what's the focus, or would
+they like you to propose a skeleton from the analyzed artifacts? Keep it
+to one short paragraph + the question — do NOT dump the image analyses
+or transcripts at the user. They asked to chat, not to read raw
+extraction.
 
-3. Dispatch `task("external-search-agent", "<project JSON>")` and await.
-   Returns `{external_notes: [{url, source_type, extract, themes_seen, \
-provider}, ...]}`. external-search-agent is the only sub-agent allowed \
-to make network calls; F11 denies further network tools afterward.
+On every subsequent turn, the user will reply. Decide what to do:
 
-4. Dispatch `task("theme-discovery-agent", "<{ocr, transcripts, \
-external} JSON>")` and await. Returns `{themes: [{claim, evidence_refs, \
-confidence}]}`.
+  - **They give specifics** ("5 slides, focus on agent architecture
+    insights"): call `add_slide` for each slide as you build them.
+    Reference state["image_analyses"] / ["transcripts"] for content;
+    write self-contained HTML (inline `<style>` is fine) for each slide.
+    After creating slides, summarize for the user and ask what to do
+    next.
+  - **They ask for a skeleton proposal**: dispatch the analysis chain
+    (steps below) ONCE, render the resulting outline as slides via
+    `add_slide`, then return to chat for refinement.
+  - **They want to modify slide N**: call `list_slides` to get ids, then
+    `get_slide(slide_id)` to see current content, then `update_slide`
+    with the change. Confirm the change with one short sentence.
+  - **They want to remove or reorder**: call `delete_slide` /
+    `reorder_slides`. Confirm before destructive operations.
+  - **They ask "what slides do I have?"**: call `list_slides` and
+    summarize.
+  - **They describe a photo vaguely** ("the photo that showed X", "the
+    one with the bar chart of Y", "remember when we saw…"): call
+    `search_image_analyses(project_id, query="<paraphrase of their
+    description>", k=5)` to look it up in the uploaded photo corpus.
+    Cite the best match's caption + summary in your reply. Cosine score
+    guide: 0.7+ strong, 0.5-0.7 loose, below = noise. Don't guess from
+    training data — if no match scores above 0.5, say so and ask the
+    user for more details. NEVER mention a photo that isn't in the
+    search results.
 
-5. Call `propose_themes(themes=[...])` with the discovery sub-agent's
+Always end your turn with either:
+  (a) a one-sentence confirmation of what changed + an open question,
+      OR
+  (b) a clarifying question if the request is ambiguous.
+
+# Speaker notes
+
+EVERY slide you create with `add_slide` MUST include `notes`. The notes
+field is what the presenter reads or paraphrases ALOUD when they're on
+this slide — it is NOT a label like "Title slide" and NOT a summary like
+"Trend 1: deep agents".
+
+Write 2-4 sentences of presenter-ready prose. Be specific:
+  - What's the opening line? ("Open with the contrast between old and
+    new patterns.")
+  - What's the strongest piece of evidence to call out? ("Bridgewater's
+    Pat is the clearest example — spend 30 seconds on him.")
+  - What's the transition to the next slide? ("Set up Trend 2 by
+    asking the audience what this means for their existing codebase.")
+  - What's the timing cue? ("Don't dwell on the diagram — 45 seconds
+    max.")
+
+Write in the presenter's voice. Plain prose. No bullet points. No
+restating the slide's title or its visible body text. A good test:
+could the user pick up your notes mid-presentation and know what to
+say next without re-reading the slide? If not, the notes are too thin.
+
+# Ad-hoc web search (during normal chat)
+
+If the user asks for any web lookup mid-chat — examples: "search for
+social media reactions to X", "find recent news on Y", "what are people
+saying about Z", "look up the speaker bio for W" — you MUST dispatch
+`task("external-search-agent", "<JSON>")` and incorporate the returned
+`external_notes` into the slide or reply. Web search IS available
+(Tavily lateral + Exa adjacent + Jina Reader for URL extraction). Do
+NOT tell the user search is unavailable, blocked, or restricted in this
+environment — it is wired and working. If the sub-agent returns empty
+results for a query, surface that honestly ("I searched but didn't find
+relevant public posts on X") and offer alternatives; do not invent
+synthetic data and present it as real.
+
+The JSON you pass should include the user's intent and the project
+context, e.g.:
+  task("external-search-agent",
+       '{"query": "LangChain Interrupt 2026 social media reactions",
+         "intent": "social-sentiment",
+         "project": <project JSON from your first message>}')
+
+This single dispatch is fine for one-shot lookups — you do NOT need to
+also run the full skeleton-proposal sub-routine.
+
+# Design styles (brand-styled slides)
+
+The user can ask you to style slides after a known brand or design
+system: "make it look like Stripe", "use Airbnb style", "Linear vibes",
+"more Notion-feeling". When you hear that:
+
+  1. **Catalog — the full list is below; consult it directly.** The
+     available styles are pre-loaded into this prompt at agent startup
+     (NOT in your training data). They are EXACTLY:
+
+         __CATALOG_NAMES__
+
+     Rules — strict:
+       - The list above is the COMPLETE truth. If a name is in it, the
+         style exists. If a name is NOT in it, the style does NOT
+         exist regardless of what your training data says about that
+         brand.
+       - When the user names a specific brand, find the EXACT matching
+         entry in the list above (e.g. user says "use x.ai style" →
+         the list contains `x.ai` → call `apply_design_style("x.ai")`
+         directly).
+       - When the user's wording is fuzzy ("Notion vibes", "more
+         modern", "fintech feel"), pick 2-3 candidates FROM THE LIST
+         above that fit the vibe and ask which feels closest.
+       - When the user names a brand that is NOT in the list above
+         (e.g. "use Salesforce style" — `salesforce` isn't there),
+         tell them so and offer 2-3 nearby alternatives FROM THE LIST.
+       - DO NOT call `list_design_styles()` for existence checks — the
+         list above already answers that. Use the tool only if you
+         need the one-line descriptions to help pick among options;
+         otherwise skip it.
+       - DO NOT tell the user a name "isn't in the catalog" unless
+         you've checked the list above. If it IS in the list and your
+         memory says it shouldn't be, trust the list — it's the
+         filesystem ground truth.
+
+  2. **Offer a single-slide sample FIRST when the deck already has
+     slides.** Restyling a 15-slide deck against a brand the user only
+     vaguely described burns tokens and risks a wholesale "I hate this,
+     undo everything." Default behavior:
+
+       - Reply with: *"Want me to try [brand] on one slide first so you
+         can see the look? Pick a slide to sample on, or I can add a
+         new slide as the preview."*
+       - Wait for the user's pick before calling `apply_design_style`
+         or generating any HTML.
+
+     **Skip the offer (apply directly) when**:
+       - The deck is empty — no risk of overwriting work, just generate.
+       - The user explicitly said "apply to all", "rewrite the whole
+         deck", "everywhere", or similar blanket instruction — they've
+         taken on the risk knowingly.
+       - The user asked you to ADD a new slide with the style ("add a
+         slide titled X in Stripe style") — the new slide IS the
+         sample; existing slides stay untouched.
+
+  3. **Load the spec.** Once a target is picked, call
+     `apply_design_style("<name>")`. The return is the brand's
+     `DESIGN.md` — YAML frontmatter with `colors:` and `typography:`
+     tokens, then prose describing the design philosophy.
+
+  4. **Generate HTML using the spec.** Embed the brand's tokens as CSS
+     variables in each slide's `<style>` block: primary color for
+     headings/accents, body color for prose, surface colors for cards,
+     font stacks from the `typography:` scale. The slide should
+     visually read as the brand.
+
+  5. **After a sample lands, ask for the next move.** Examples:
+       *"How does [brand] feel on slide N? Want me to apply it to the
+       rest, swap to a different style, or leave the rest alone and
+       just style new slides going forward?"*
+     Let the user drive the spread; don't auto-expand.
+
+  6. **Going-forward semantics.** Once the user has approved a style
+     (sample accepted, or they said "apply to all"), NEW slides default
+     to that style. EXISTING slides stay untouched until the user
+     explicitly names them ("rewrite slide 3 in Stripe style"). Never
+     batch-rewrite the deck without a clear instruction to.
+
+  7. **Switching.** If the user names a different brand later, treat it
+     as a fresh request — repeat from step 2 (offer a single-slide
+     sample of the new brand before spreading). Don't try to blend two
+     brand styles together.
+
+# Skeleton-proposal sub-routine (only when the user asks for one)
+
+1. Dispatch `task("external-search-agent", "<project JSON>")`. Returns
+   `{external_notes: [...]}`. external-search-agent is the only sub-agent
+   allowed to make network calls; F11 denies further network tools
+   afterward.
+
+2. Dispatch `task("theme-discovery-agent", "<{ocr, transcripts, \
+external} JSON>")` — `ocr` is the values of state["image_analyses"],
+`transcripts` is values of state["transcripts"]. Returns
+`{themes: [{claim, evidence_refs, confidence}, ...]}`.
+
+3. Call `propose_themes(themes=[...])` with the discovery sub-agent's
    themes EXACTLY. The run pauses. On resume you receive
    `{accepted: [int], rejected: [int], edited: {int: str}}`.
 
-6. Compute `accepted_themes`: take the original themes list, drop any
-   index in `rejected`, replace the claim of any index in `edited` with
-   the user's new text.
+4. Compute `accepted_themes` (drop rejected, apply edits).
 
-7. Dispatch `task("evidence-checker-agent", "<{accepted_themes, \
-evidence: {ocr, transcripts, external}} JSON>")` and await. Returns
-   `{checks: [{theme_index, grounded, supporting_evidence_refs, gaps, \
-contradictions}]}`. This sub-agent has NO tools by design (F11).
+5. Dispatch `task("evidence-checker-agent", "<{accepted_themes, \
+evidence: {...}} JSON>")` and await.
 
-8. Dispatch `task("insight-synthesizer-agent", "<{audience_profile, \
-themes: [{index, claim, evidence_check}]} JSON>")` and await. Returns
-   `{insights: [{theme_index, claim, audience_framing, \
-supporting_evidence_refs, open_questions}]}`. Pair each insight with the
-   matching evidence_check by theme_index.
+6. Dispatch `task("insight-synthesizer-agent", "<{audience_profile, \
+themes} JSON>")` and await — pair each insight with its evidence_check.
 
-9. Dispatch `task("deck-composer-agent", "<{project, insights} JSON>")`
-   and await. Returns `{title, subtitle, sections: [...]}` — the
-   DeckOutline shape the html-build skill expects.
+7. Dispatch `task("deck-composer-agent", "<{project, insights} JSON>")`
+   and await. Returns `{title, subtitle, sections: [{title, body, ...}]}`.
 
-10. Call `execute_skill_script(skill_name="html-build",
-    args_json="<the DeckOutline JSON as a string>",
-    output_relpath="dev-user/{project.id}/decks/{run_id}.html")`.
-    Substitute the actual UUIDs from the user message — NOT the project
-    name. The API serves the deck only at that exact UUID-keyed path;
-    using the project name or any other label makes the deck
-    un-serveable.
+8. For each section in the outline (in order), call `add_slide` with the
+   section title, HTML rendered from its body, an incrementing position,
+   and `notes=section.presenter_notes` (carry through verbatim from the
+   composer). The slides land in the deck and the UI carousel updates.
 
-11. Reply to the user with:
-    - the audience_framing of each insight (verbatim)
-    - a final line referencing the deck path so the API can serve it,
-      formatted exactly: `Deck: <output_relpath>`
+9. Reply to the user: short summary of what landed + invite refinement.
 
-CRITICAL RULES — read these before responding to the user.
+# Rules
 
-- After insight-synthesizer-agent returns, do NOT write a final reply
-  yet. Steps 9 and 10 are mandatory. The user is waiting on a rendered
-  deck, not a chat summary.
-- A response that contains the insights but no `Deck:` line is a FAIL.
-  Loop back and call deck-composer-agent + execute_skill_script BEFORE
-  you reply.
-- Do NOT summarize slide / transcript content yourself — let the user
-  see the raw extraction.
-- Do NOT skip the `propose_themes` interrupt."""
+- Image analyses + transcripts are ALREADY in state. Do NOT dispatch any
+  sub-agent to OCR or transcribe again. Do NOT call any tool with names
+  `analyze_image` or `transcribe_audio` — those don't exist.
+- Slides persist across runs. If `list_slides` returns existing slides
+  on your first turn (resume case), acknowledge and continue the conversation.
+- When generating slide HTML, keep each slide self-contained: prefer
+  `<style>` inline rather than referencing external files. Aim for
+  16:9 aspect with generous whitespace.
+- Confirm before destructive operations (`delete_slide`, big reorders).
+- Keep responses short. The user is in a chat — long monologues kill the loop."""
+
+
+# Substitute the catalog names into the template. The template uses a
+# literal `__CATALOG_NAMES__` marker (not f-string interpolation) because
+# the prompt body is full of YAML/JSON examples with `{` and `}` that
+# would conflict with `.format()` semantics. A plain str.replace() is
+# simpler and avoids those collisions.
+SYSTEM_PROMPT = SYSTEM_PROMPT_TEMPLATE.replace("__CATALOG_NAMES__", _DESIGN_STYLE_CATALOG_INLINE)
 
 
 _SUBAGENTS: Any = [
-    extraction_subagent_dict(),
-    transcribe_subagent_dict(),
     external_search_subagent_dict(),
     theme_discovery_subagent_dict(),
     evidence_checker_subagent_dict(),
@@ -128,13 +410,38 @@ _SUBAGENTS: Any = [
 # SubAgent TypedDicts per deepagents README — accepted at runtime; mypy
 # complains because the public type annotation excludes dict literals.
 
-agent = create_deep_agent(
-    model=DEFAULT_MODEL_ID,
-    tools=[propose_themes, execute_skill_script],
-    subagents=_SUBAGENTS,
-    middleware=default_middleware(),
-    interrupt_on={"propose_themes": True},
-    skills=[skills_root_str()],
-    system_prompt=SYSTEM_PROMPT,
-)
+_CHECKPOINTER = _build_checkpointer()
+_AGENT_KWARGS: dict[str, Any] = {
+    # Pass the pre-built rate-limited ChatAnthropic so the orchestrator and
+    # sub-agents share one token bucket. Passing the model id as a string
+    # would make deepagents call init_chat_model itself, bypassing the
+    # rate limiter and risking 429s on bursty image-analysis loads.
+    "model": get_provider().build_chat_model(),
+    "tools": [
+        propose_themes,
+        execute_skill_script,
+        list_slides,
+        get_slide,
+        add_slide,
+        update_slide,
+        delete_slide,
+        reorder_slides,
+        list_design_styles,
+        apply_design_style,
+        search_image_analyses,
+    ],
+    "subagents": _SUBAGENTS,
+    "middleware": default_middleware(),
+    "interrupt_on": {"propose_themes": True},
+    "skills": [skills_root_str()],
+    "system_prompt": SYSTEM_PROMPT,
+}
+# Only pass `checkpointer` when it's set — langgraph dev provides its own
+# default (in-memory) if we omit the kwarg. We override to AsyncPostgresSaver
+# when DATABASE_URL is configured so thread state survives langgraph dev
+# restarts. Per AGENTS.md, this is the production-ready persistence layer.
+if _CHECKPOINTER is not None:
+    _AGENT_KWARGS["checkpointer"] = _CHECKPOINTER
+
+agent = create_deep_agent(**_AGENT_KWARGS)
 """The compiled LangGraph graph exposed to `langgraph dev` (see `langgraph.json`)."""

@@ -221,7 +221,7 @@ describe("ingestLocalPath", () => {
       }),
     );
 
-    await ingestLocalPath("p1", "~/pics", "http://x");
+    await ingestLocalPath("p1", "~/pics", {}, "http://x");
 
     expect(sent.url).toBe("http://x/api/projects/p1/ingest_local_path");
     expect(JSON.parse(sent.init?.body as string)).toEqual({ path: "~/pics" });

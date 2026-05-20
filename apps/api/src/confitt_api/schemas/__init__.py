@@ -6,9 +6,11 @@ from .image_analysis import (
     ImageAnalysisEditRequest,
     ImageAnalysisRedoRequest,
     ImageAnalysisResponse,
+    ImageAnalysisSearchHit,
+    ImageAnalysisSearchRequest,
 )
 from .project import ProjectCreate, ProjectResponse
-from .run import RunCreateResponse
+from .run import RunCreateResponse, RunResponse
 from .scoring import (
     LabelSubmitRequest,
     QualityLabelResponse,
@@ -22,6 +24,14 @@ from .search_result import (
     SearchResultCreateRequest,
     SearchResultResponse,
 )
+from .slide import (
+    SlideCreateRequest,
+    SlideReorderRequest,
+    SlideResponse,
+    SlideUpdateRequest,
+    SlideWithContentResponse,
+)
+from .transcript import TranscriptResponse, TranscriptSegment
 
 __all__ = [
     "ArtifactResponse",
@@ -31,14 +41,24 @@ __all__ = [
     "ImageAnalysisEditRequest",
     "ImageAnalysisRedoRequest",
     "ImageAnalysisResponse",
+    "ImageAnalysisSearchHit",
+    "ImageAnalysisSearchRequest",
     "LabelSubmitRequest",
     "ProjectCreate",
     "ProjectResponse",
     "QualityLabelResponse",
     "RunCreateResponse",
+    "RunResponse",
     "ScoreDataResponse",
     "SearchResultCreateRequest",
     "SearchResultResponse",
+    "SlideCreateRequest",
+    "SlideReorderRequest",
+    "SlideResponse",
+    "SlideUpdateRequest",
+    "SlideWithContentResponse",
     "ThemeForScoring",
     "TrajectoryEvent",
+    "TranscriptResponse",
+    "TranscriptSegment",
 ]

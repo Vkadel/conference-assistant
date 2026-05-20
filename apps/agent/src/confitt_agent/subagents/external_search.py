@@ -11,11 +11,38 @@ from .base import ExecutionMode, SubAgentSpec
 
 _PROMPT = """You are the external-coverage specialist for Confitt.
 
-INPUT: the orchestrator's user message contains the conference metadata
-(name, year, audience_profile) as a JSON object.
+# Input
 
-ACTION: do AT MOST four searches, total. Stay well under the per-run cap
-of 15 Tavily / 8 Exa / 30 Jina extractions.
+The orchestrator's user message is JSON. Two shapes are valid:
+
+  A. Skeleton-proposal dispatch — conference metadata only:
+       {"name": "...", "year": 2026, "audience_profile": "..."}
+     Your job: pull post-conference coverage + adjacent-conference
+     signal. Use the four-query plan in section "Default plan" below.
+
+  B. Ad-hoc lookup dispatch — explicit query with intent:
+       {"query": "...", "intent": "social-sentiment" | "news" | "...",
+        "project": {"name": "...", "year": ..., ...}}
+     Your job: answer the orchestrator's specific question. Build search
+     queries from `query` directly. The conference name + year give you
+     context for narrowing. Examples:
+       - intent="social-sentiment" → search Twitter/X, LinkedIn, Reddit
+         mentions: `web_search("<query> twitter OR linkedin OR reddit",
+         mode="lateral")`
+       - intent="news" → `web_search("<query>", mode="lateral", limit=5)`
+       - intent unspecified → run the literal `query` lateral first.
+
+# Hard requirement
+
+You MUST call at least one `web_search` before returning external_notes.
+Returning `{"external_notes": []}` without first invoking the tool is a
+bug — if the conference name or query is unfamiliar to you, search FIRST
+and let the results inform you. Never claim search is unavailable.
+
+# Default plan (input shape A — conference metadata)
+
+Do AT MOST four searches, total. Stay well under the per-run cap of
+15 Tavily / 8 Exa / 30 Jina extractions.
 
   1. `web_search(query="<conference> <year> recap", mode="lateral", limit=5)`
      — pulls likely recap blogs and post-conference write-ups.
@@ -30,13 +57,15 @@ signal.
   4. For up to 3 of the most promising URLs above, call `fetch_url(url)`
      to extract their content as markdown.
 
-OUTPUT: respond with ONLY a JSON object in this exact shape:
+# Output
+
+Respond with ONLY a JSON object in this exact shape:
   {
     "external_notes": [
       {
         "url": "<the URL>",
-        "source_type": "recap" | "adjacent" | "social",
-        "extract": "<2-4 sentence summary of what's useful for theme discovery>",
+        "source_type": "recap" | "adjacent" | "social" | "news",
+        "extract": "<2-4 sentence summary of what's useful>",
         "themes_seen": ["<theme phrase>", ...],
         "provider": "tavily" | "exa" | "jina"
       },
@@ -44,9 +73,14 @@ OUTPUT: respond with ONLY a JSON object in this exact shape:
     ]
   }
 
+If `web_search` returned results but you judged none usable, include
+them anyway with a candid `extract` (e.g. "thin coverage — single
+tweet, no substantive discussion") so the orchestrator can decide. An
+empty `external_notes` list is only valid when EVERY search returned
+zero results.
+
 Do NOT call further tools after returning the JSON. Do NOT include any
-text outside the JSON object. The orchestrator will inject this into
-theme-discovery alongside OCR + transcripts.
+text outside the JSON object.
 
 F11 reminder: once you've called any `web_search` or `fetch_url`, all
 further network calls in this run will be denied. Plan your queries so

@@ -5,12 +5,16 @@ PR7: `ModelFallbackMiddleware` (provider redundancy — Anthropic primary, then
      OpenAI, then Gemini). The fallback chain is filtered at build time to
      only include providers whose API key is set, so a missing OPENAI_API_KEY
      just means "skip OpenAI in the chain", not "agent fails to build".
+ETL: `DeterministicETLMiddleware` runs server-side OCR + transcription via
+     the API before the orchestrator's first LLM turn, so the agent never
+     sees raw file paths or pays tokens to loop over artifacts.
 """
 
 from typing import Any
 
 from ..config import get_settings
 from ..llm import GOOGLE_FALLBACK_MODEL_ID, OPENAI_FALLBACK_MODEL_ID
+from .etl import DeterministicETLMiddleware
 
 
 def _available_fallbacks() -> tuple[str, ...]:
@@ -42,6 +46,20 @@ def default_middleware() -> list[Any]:
     )
 
     middleware: list[Any] = []
+
+    # ETL runs first — it must finish before the orchestrator's first LLM
+    # call so `image_analyses` and `transcripts` are in state by the time
+    # the orchestrator decides what to dispatch.
+    middleware.append(DeterministicETLMiddleware())
+
+    # NOTE: `SummarizationMiddleware` is NOT added here. `create_deep_agent`
+    # wires its own copy internally (uses the orchestrator's model — Sonnet
+    # 4.6 — see deepagents/graph.py:create_summarization_middleware). Adding
+    # another instance trips the factory's "remove duplicate middleware
+    # instances" assertion. If we ever want a cheaper-model summarization
+    # pass (Haiku instead of Sonnet), exclude deepagents' default via its
+    # public alias and inject our own; for the prototype the built-in is
+    # fine.
 
     fallbacks = _available_fallbacks()
     if fallbacks:

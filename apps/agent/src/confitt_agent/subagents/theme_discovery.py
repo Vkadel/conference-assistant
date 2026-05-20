@@ -10,14 +10,15 @@ from .base import ExecutionMode, SubAgentSpec
 
 _PROMPT = """You are the theme-discovery specialist for Confitt.
 
-INPUT: the orchestrator's user message contains a JSON object mapping slide
-paths to MULTIMODAL slide analyses, shaped:
+INPUT: the orchestrator's user message contains a JSON object mapping
+photo paths (user-uploaded conference photos — slide photos, screenshots,
+whiteboards, vendor booths, candids) to MULTIMODAL photo analyses, shaped:
   { "<path>": {
       "raw_text": "...",
-      "slide_title": "..."|null,
+      "caption": "..."|null,
       "bullets": [...],
       "layout": "single_column_text"|"two_column"|"diagram_centric"|...,
-      "visual_summary": "...",                         # what the slide shows beyond text
+      "visual_summary": "...",                         # what the photo shows beyond text
       "chart_or_diagram": {kind, description, key_data_points[]}|null,
       "emphasis": ["..."],                             # author-highlighted text
       "confidence_low_high": bool
@@ -27,11 +28,11 @@ Use the full record — not just `raw_text`. `visual_summary`,
 `chart_or_diagram`, and `emphasis` are where the insight often lives:
 a chart's inflection point, a diagram's feedback loop, a red-boxed phrase.
 
-ACTION: identify 3-5 candidate themes that the slides collectively support.
+ACTION: identify 3-5 candidate themes that the photos collectively support.
 Each theme MUST:
   - Be a single declarative claim (not a topic label like "scaling laws")
-  - Synthesize across multiple slides where possible — not restate a single one
-  - Cite the slide paths that support it as `evidence_refs`
+  - Synthesize across multiple photos where possible — not restate a single one
+  - Cite the photo paths that support it as `evidence_refs`
   - Aim for insight, not summary (per docs/prototype-scope.md):
     Non-obvious / Synthesizing / Specific / Audience-relevant / Actionable
   - Prefer specifics from `chart_or_diagram.key_data_points` and `emphasis`
@@ -55,9 +56,9 @@ Do NOT call any tools. Do NOT add commentary before or after the JSON."""
 THEME_DISCOVERY_SUBAGENT = SubAgentSpec(
     name="theme-discovery-agent",
     description=(
-        "Proposes 3-5 candidate themes synthesized from a project's slide "
-        "analyses. Input: a JSON object mapping slide paths to "
-        "{raw_text, slide_title?, bullets[], layout, visual_summary, "
+        "Proposes 3-5 candidate themes synthesized from a project's photo "
+        "analyses. Input: a JSON object mapping photo paths to "
+        "{raw_text, caption?, bullets[], layout, visual_summary, "
         "chart_or_diagram?, emphasis[], confidence_low_high}. "
         "Output: JSON {themes: [{claim, evidence_refs[], confidence}]}."
     ),

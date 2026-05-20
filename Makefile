@@ -70,7 +70,11 @@ env: ## Copy .env.example → .env for every app that ships one.
 ## Dev (foreground per-terminal OR background via dev-up)
 .PHONY: up down restart logs ps dev dev-web dev-api dev-agent dev-up dev-down dev-tail
 
-DEV_API_CMD   := $(UV) run --package confitt-api uvicorn confitt_api.main:app --reload --host 0.0.0.0 --port 8000
+# cd into apps/api so pydantic-settings finds apps/api/.env (which sets
+# CONFITT_VFS_ROOT to an absolute path). Without the cd, vfs_root falls
+# back to the relative default "./vfs" and writes land at the repo root
+# instead of apps/api/vfs/, where the agent reads from.
+DEV_API_CMD   := cd apps/api && $(UV) run uvicorn confitt_api.main:app --reload --host 0.0.0.0 --port 8000
 DEV_AGENT_CMD := $(NX) run agent:dev
 DEV_WEB_CMD   := $(NX) run web:dev
 
@@ -200,7 +204,7 @@ scan-secrets: ## Scan repo for committed secrets.
 	npx --yes gitleaks detect --source . --redact --no-banner
 
 ## Database
-.PHONY: db-migrate db-revision db-downgrade db-reset db-psql
+.PHONY: db-migrate db-revision db-downgrade db-reset db-psql reset-data
 db-migrate: ## Apply Alembic migrations to head.
 	cd apps/api && $(UV) run alembic upgrade head
 
@@ -222,7 +226,30 @@ db-reset: ## DESTRUCTIVE: drop the local DB volume and re-migrate.
 db-psql: ## Open a psql shell against the local DB.
 	$(COMPOSE) exec postgres psql -U confitt -d confitt
 
+reset-data: ## DESTRUCTIVE: delete every project (DB + VFS) but keep the schema.
+	@printf "$(RED)Wipes ALL projects, artifacts, runs, and VFS files. Schema stays. Ctrl-C to abort. $(RESET)"
+	@read -r _
+	$(COMPOSE) exec -T postgres psql -U confitt -d confitt -c "DELETE FROM projects;"
+	rm -rf apps/api/vfs/dev-user/*
+	@printf "$(GREEN)✓ wiped DB rows + apps/api/vfs/dev-user/*$(RESET)\n"
+
 ## CI parity
+.PHONY: sync-design-styles
+sync-design-styles: ## Pull VoltAgent/awesome-design-md into ./design-styles (one-time; for container builds, the Dockerfile bakes the same path).
+	@echo "Syncing design styles from VoltAgent/awesome-design-md..."
+	@rm -rf design-styles
+	@TMP=$$(mktemp -d) && \
+		git clone --depth 1 --quiet https://github.com/VoltAgent/awesome-design-md.git "$$TMP" && \
+		mv "$$TMP/design-md" ./design-styles && \
+		rm -rf "$$TMP"
+	@printf "$(GREEN)✓ synced %s design styles → ./design-styles/$(RESET)\n" "$$(find design-styles -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
+
+.PHONY: sync-embedding-model
+sync-embedding-model: ## Download BAAI/bge-base-en-v1.5 to ./models (one-time; baked into the Docker image separately at build time).
+	@echo "Syncing bge-base-en-v1.5 embedding model..."
+	@uv run --package confitt-api python scripts/sync_embedding_model.py
+	@printf "$(GREEN)✓ model ready at ./models/bge-base-en-v1.5/$(RESET)\n"
+
 .PHONY: ci
 ci: install check test ## Mirror CI locally.
 	@printf "$(GREEN)✓ CI parity run passed$(RESET)\n"

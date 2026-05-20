@@ -151,7 +151,7 @@ function ImageCard({
       <div className="flex items-start gap-3">
         <img
           src={artifactContentUrl(projectId, artifact.id)}
-          alt={analysis?.slide_title ?? "image"}
+          alt={analysis?.caption ?? "image"}
           className="h-32 w-32 flex-shrink-0 rounded border border-zinc-800 object-cover"
         />
         <div className="min-w-0 flex-1">
@@ -176,8 +176,8 @@ function ImageCard({
               </span>
             )}
           </div>
-          {analysis?.slide_title && (
-            <div className="mt-1 text-sm font-medium text-zinc-100">{analysis.slide_title}</div>
+          {analysis?.caption && (
+            <div className="mt-1 text-sm font-medium text-zinc-100">{analysis.caption}</div>
           )}
           {analysis && (
             <div className="mt-1 line-clamp-3 text-[11px] italic text-zinc-400">
@@ -345,7 +345,7 @@ function EditForm({
   onCancel: () => void;
   onError: (e: string) => void;
 }) {
-  const [slideTitle, setSlideTitle] = useState(analysis.slide_title ?? "");
+  const [caption, setCaption] = useState(analysis.caption ?? "");
   const [visualSummary, setVisualSummary] = useState(analysis.visual_summary);
   const [userNotes, setUserNotes] = useState(analysis.user_notes ?? "");
   const [saving, setSaving] = useState(false);
@@ -354,7 +354,7 @@ function EditForm({
     setSaving(true);
     try {
       await editImageAnalysis(projectId, analysis.id, {
-        slide_title: slideTitle || null,
+        caption: caption || null,
         visual_summary: visualSummary,
         user_notes: userNotes || null,
       });
@@ -371,8 +371,8 @@ function EditForm({
       <label className="block">
         <span className="text-[9px] uppercase tracking-wider text-zinc-500">slide title</span>
         <input
-          value={slideTitle}
-          onChange={(e) => setSlideTitle(e.target.value)}
+          value={caption}
+          onChange={(e) => setCaption(e.target.value)}
           className="mt-1 block w-full rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
         />
       </label>
