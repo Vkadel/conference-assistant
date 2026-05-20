@@ -1,36 +1,43 @@
 """Host-side tools the agent calls.
 
-PR2: `analyze_image` (Claude vision — multimodal image analysis: text +
-     layout + visual summary + chart/diagram structure + emphasis). The
-     three-phase pipeline (PR3-phase) wraps this in `extraction-agent`
-     and persists each result to the `image_analyses` table.
-PR3: `propose_themes` (HITL interrupt — pauses the orchestrator until the
-     user accepts/edits/rejects the candidate themes).
-PR5: `transcribe_audio` (faster-whisper `distil-large-v3` on the host).
-PR6: `web_search` + `fetch_url` (Tavily / Exa / Jina via the SearchProvider
-     abstraction; every response is wrapped in `<untrusted_external>` and
-     subject to F11 capability gating).
-PR8b: `execute_skill_script` — subprocess-runs a SKILL's render script
-     against a stdin-supplied JSON payload (prototype's stand-in for
-     deepagents' QuickJS/Modal `execute` capability).
+Image OCR + audio transcription used to live here as `analyze_image` and
+`transcribe_audio` host tools. They moved to deterministic server-side
+ETL when `DeterministicETLMiddleware` shipped — the orchestrator now
+reads pre-computed `image_analyses` and `transcripts` from state instead
+of dispatching LLM-driven loops over file paths.
 
-Future tools (deck-export, etc.) land alongside the sub-agents that need them.
+Remaining tools:
+- `propose_themes` — HITL interrupt that pauses the orchestrator until
+  the user accepts/edits/rejects the candidate themes.
+- `web_search` + `fetch_url` — Tavily / Exa / Jina via the SearchProvider
+  abstraction; every response is wrapped in `<untrusted_external>` and
+  subject to F11 capability gating.
+- `execute_skill_script` — subprocess-runs a SKILL's render script
+  against a stdin-supplied JSON payload (prototype's stand-in for
+  deepagents' QuickJS/Modal `execute` capability).
 """
 
 import asyncio
-import base64
 import json
 import sys
-import tempfile
 from pathlib import Path
 from typing import Annotated, Any
 
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
-from ..api_client import persist_image_analysis, project_id_from_vfs_path
+from ..api_client import (
+    create_slide_via_api,
+    delete_slide_via_api,
+    get_design_style_via_api,
+    get_slide_via_api,
+    list_design_styles_via_api,
+    list_slides_via_api,
+    reorder_slides_via_api,
+    search_image_analyses_via_api,
+    update_slide_via_api,
+)
 from ..config import get_settings
-from ..llm import get_provider
 from ..search import (
     ExaProvider,
     SearchProviderError,
@@ -40,7 +47,6 @@ from ..search import (
     extract_url as jina_extract_url,
 )
 from ..skills_loader import skills_root
-from ..vfs import LocalVfsBackend
 from .capability_gate import (
     can_call,
     gated_denial_message,
@@ -48,213 +54,6 @@ from .capability_gate import (
     query_hash,
     untrusted_wrap,
 )
-
-
-class ChartOrDiagram(BaseModel):
-    """Structured reading of a chart / diagram on the slide, if present."""
-
-    kind: str = Field(
-        description=(
-            "One of: bar_chart, line_chart, pie_chart, scatter, flow_diagram, "
-            "architecture, comparison_matrix, screenshot, photo, other."
-        ),
-    )
-    description: str = Field(
-        description=(
-            "1-3 sentence natural-language reading of what the visual conveys "
-            "(trend, structure, relationship). Stay faithful — do not invent."
-        ),
-    )
-    key_data_points: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Specific readings the visual makes legible, e.g. "
-            "'line crosses 50%% around 2024' or "
-            "'box A feeds box B with arrow labeled retry'. Empty if none."
-        ),
-    )
-
-
-class ImageAnalysis(BaseModel):
-    """Multimodal image analysis: text + visual structure from Claude vision.
-
-    Returns both the text content (raw_text, bullets, slide_title-if-any)
-    and the visual content (layout, visual_summary, chart_or_diagram,
-    emphasis) so theme-discovery downstream has signal about what each
-    image *shows*, not only what it says. Slide-title-bearing images
-    populate `slide_title`; whiteboards, photos of speakers, etc. leave
-    it null.
-    """
-
-    raw_text: str = Field(description="Full text content of the slide, in reading order.")
-    slide_title: str | None = Field(
-        default=None,
-        description="The slide's title, if one is visually distinct.",
-    )
-    bullets: list[str] = Field(
-        default_factory=list,
-        description="Top-level bullet points / list items as separate strings.",
-    )
-    layout: str = Field(
-        description=(
-            "One of: single_column_text, two_column, diagram_centric, "
-            "chart_centric, title_only, photo_with_overlay, mixed."
-        ),
-    )
-    visual_summary: str = Field(
-        description=(
-            "1-3 sentence description of what the slide visually shows BEYOND "
-            "its text (diagrams, charts, photos, layout signals). If the slide "
-            "is text-only, say so in one short sentence."
-        ),
-    )
-    chart_or_diagram: ChartOrDiagram | None = Field(
-        default=None,
-        description=(
-            "Structured reading when the slide centers on a chart, diagram, or "
-            "screenshot. Null for text-only slides."
-        ),
-    )
-    emphasis: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Text the author visibly emphasized (red, bold, larger, "
-            "highlighted, boxed). Empty if no emphasis is visible."
-        ),
-    )
-    confidence_low_high: bool = Field(
-        description=(
-            "True if the model has high confidence in the extraction; False if "
-            "the image is blurry, low-contrast, partly cut off, or otherwise hard to read."
-        ),
-    )
-
-
-_IMAGE_PROMPT = (
-    "Analyze this conference image. It might be a projected slide, a "
-    "whiteboard, a speaker photo, a vendor booth, a screenshot, or a "
-    "candid scene. Return both its TEXT and its VISUAL content — diagrams, "
-    "charts, layout, and emphasis often carry the insight, not just the "
-    "bullet points.\n\n"
-    "Fields:\n"
-    "- raw_text: full text in reading order, verbatim\n"
-    "- slide_title: title if visually distinct, else null\n"
-    "- bullets: top-level bullets as separate strings\n"
-    "- layout: choose one of single_column_text, two_column, diagram_centric, "
-    "chart_centric, title_only, photo_with_overlay, mixed\n"
-    "- visual_summary: 1-3 sentences describing what the slide SHOWS beyond "
-    "the text. If text-only, say so in one short sentence.\n"
-    "- chart_or_diagram: null UNLESS the slide centers on a chart, diagram, "
-    "screenshot, or photo. When present, fill kind / description / "
-    "key_data_points with specific readings (numbers, trends, labeled arrows).\n"
-    "- emphasis: list any text the author visibly highlighted (red, bold, "
-    "larger font, boxed, underlined). Empty list if none.\n"
-    "- confidence_low_high: true if confident, false if blurry or hard to read\n\n"
-    "Rules:\n"
-    "- Stay faithful — do not invent details, numbers, or relationships "
-    "that aren't visible.\n"
-    "- For charts, prefer specific readings ('curve crosses 50%% around 2024') "
-    "over vague ones ('upward trend').\n"
-    "- For diagrams, describe the relationships (arrows, hierarchy, "
-    "feedback loops) — not just the boxes."
-)
-
-
-@tool
-async def analyze_image(
-    vfs_path: Annotated[str, "Path of the image relative to CONFITT_VFS_ROOT."],
-    hint: Annotated[
-        str | None,
-        "Optional user hint appended to the prompt — for redo with correction.",
-    ] = None,
-) -> dict[str, Any]:
-    """Read an image from the VFS and analyze it via Claude vision.
-
-    Returns text AND visual content (layout, diagrams, charts, emphasis) so
-    downstream theme-discovery has signal about *what the image shows* — not
-    only the words on it. `hint` is appended to the analysis prompt when
-    present, used by the redo flow to nudge a corrected reading.
-
-    Args:
-        vfs_path: Relative path under CONFITT_VFS_ROOT, e.g.
-            ``dev-user/<project_id>/photos/<sha256>.jpg``.
-        hint: User-supplied correction hint (e.g. "you missed the chart
-            in the bottom right").
-
-    Returns:
-        Dict matching `ImageAnalysis`: raw_text, slide_title, bullets, layout,
-        visual_summary, chart_or_diagram, emphasis, confidence_low_high.
-    """
-    settings = get_settings()
-    vfs = LocalVfsBackend(settings.vfs_root)
-    image_bytes = vfs.read(vfs_path)
-
-    # Assume JPEG since the API layer normalizes everything to JPEG at ingest.
-    b64 = base64.standard_b64encode(image_bytes).decode("ascii")
-
-    provider = get_provider()
-    llm = provider.build_chat_model().with_structured_output(ImageAnalysis)
-    prompt_text = _IMAGE_PROMPT
-    if hint:
-        # Surfaced visually so the model treats it as a correction signal
-        # rather than blending it into the default instructions.
-        prompt_text = (
-            f"{_IMAGE_PROMPT}\n\nUSER CORRECTION HINT (apply on this pass):\n{hint.strip()}"
-        )
-    message = {
-        "role": "user",
-        "content": [
-            {
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": "image/jpeg",
-                    "data": b64,
-                },
-            },
-            {"type": "text", "text": prompt_text},
-        ],
-    }
-    raw = await llm.ainvoke([message])
-    # `with_structured_output(ImageAnalysis)` returns a `ImageAnalysis` at
-    # runtime but the typed signature is `dict | BaseModel`; coerce explicitly.
-    result = raw if isinstance(raw, ImageAnalysis) else ImageAnalysis.model_validate(raw)
-    analysis_dict = result.model_dump()
-
-    # Persist to the API so the carousel UI can render this image's analysis
-    # as it lands. Project id is encoded in the VFS path. Persistence
-    # failures are non-fatal — the analysis is still returned to the
-    # calling sub-agent so the agent run can complete.
-    project_id = project_id_from_vfs_path(vfs_path)
-    persisted: dict[str, Any] | None = None
-    if project_id:
-        persisted = await persist_image_analysis(
-            project_id,
-            vfs_path,
-            analysis_dict,
-            user_correction_hint=hint,
-        )
-
-    # Emit a custom stream event so the UI knows a new analysis is ready
-    # without polling. Best-effort: stream writer is only available inside
-    # a langgraph run context.
-    try:
-        from langgraph.config import get_stream_writer  # noqa: PLC0415
-
-        writer = get_stream_writer()
-        writer(
-            {
-                "kind": "image_analysis_ready",
-                "vfs_path": vfs_path,
-                "project_id": project_id,
-                "analysis_id": (persisted or {}).get("id"),
-            }
-        )
-    except (ImportError, RuntimeError, LookupError):
-        # Outside a langgraph run (eg. unit tests) — no writer available.
-        pass
-
-    return analysis_dict
 
 
 class ThemeCandidate(BaseModel):
@@ -290,71 +89,6 @@ async def propose_themes(
     # output with the user's response. Kept here for documentation and
     # for the case where HITL is disabled in unit tests.
     return {"accepted": [], "rejected": [], "edited": {}}
-
-
-# ─── Transcription (Whisper) ──────────────────────────────────────────────
-
-_WHISPER_MODEL_SIZE = "distil-large-v3"
-_whisper_singleton: Any = None
-
-
-def _get_whisper() -> Any:  # noqa: ANN401  # WhisperModel type isn't importable without deferred import
-    """Lazy-load the WhisperModel singleton.
-
-    Cold-start downloads ~1.5GB from HF Hub on first call. CPU-only with
-    int8 quantization — Apple Silicon CPU achieves ~3-8x real-time.
-    """
-    global _whisper_singleton  # noqa: PLW0603
-    if _whisper_singleton is None:
-        from faster_whisper import (  # type: ignore[import-untyped]  # noqa: PLC0415
-            WhisperModel,
-        )
-
-        _whisper_singleton = WhisperModel(
-            _WHISPER_MODEL_SIZE,
-            device="cpu",
-            compute_type="int8",
-        )
-    return _whisper_singleton
-
-
-def _run_whisper_sync(wav_bytes: bytes) -> dict[str, Any]:
-    """Run faster-whisper.transcribe synchronously on a WAV byte blob."""
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
-        handle.write(wav_bytes)
-        tmp_path = Path(handle.name)
-    try:
-        model = _get_whisper()
-        segments, info = model.transcribe(str(tmp_path), beam_size=5)
-        return {
-            "segments": [
-                {"t_start": float(s.start), "t_end": float(s.end), "text": s.text} for s in segments
-            ],
-            "language": info.language,
-        }
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
-@tool
-async def transcribe_audio(
-    vfs_path: Annotated[str, "Path of the audio file relative to CONFITT_VFS_ROOT."],
-) -> dict[str, Any]:
-    """Read a WAV audio file from the VFS and transcribe via Whisper.
-
-    Args:
-        vfs_path: Relative path under CONFITT_VFS_ROOT, typically
-            ``dev-user/<project_id>/audio/<sha256>.wav``.
-
-    Returns:
-        Dict with keys ``segments`` (list of {t_start, t_end, text}) and
-        ``language`` (ISO-639-1 code Whisper detected).
-    """
-    settings = get_settings()
-    vfs = LocalVfsBackend(settings.vfs_root)
-    wav_bytes = vfs.read(vfs_path)
-    # faster-whisper is sync; offload to a thread so we don't block the loop.
-    return await asyncio.to_thread(_run_whisper_sync, wav_bytes)
 
 
 # ─── External search (PR6) ────────────────────────────────────────────────
@@ -415,6 +149,238 @@ async def fetch_url(
         return f"fetch_url failed: {exc}"
     mark_untrusted_seen()
     return untrusted_wrap(markdown, source=f"fetch:jina:{query_hash(url)}")
+
+
+# ─── Slide tools (chat-driven deck authoring) ─────────────────────────────
+
+
+@tool
+async def list_slides(
+    project_id: Annotated[str, "Project UUID — pass from the user-message context."],
+) -> list[dict[str, Any]]:
+    """List every slide in the deck, ordered by position.
+
+    Use this before editing to see the current deck shape, slide ids, and
+    titles. Returns metadata only (no HTML bodies) — call `get_slide` for
+    a specific slide's content.
+    """
+    return await list_slides_via_api(project_id)
+
+
+@tool
+async def get_slide(
+    project_id: Annotated[str, "Project UUID."],
+    slide_id: Annotated[str, "Slide UUID returned by `list_slides`."],
+) -> dict[str, Any]:
+    """Return one slide's full metadata AND its rendered HTML body.
+
+    Use this when the user asks to see or modify a specific slide and you
+    need the current contents to make a targeted edit.
+    """
+    return await get_slide_via_api(project_id, slide_id)
+
+
+@tool
+async def add_slide(
+    project_id: Annotated[str, "Project UUID."],
+    title: Annotated[str, "Short title — shown in the carousel."],
+    html_content: Annotated[
+        str,
+        "Full HTML for the slide body. Self-contained: include any <style> "
+        "inline; the renderer wraps in a minimal HTML5 doctype.",
+    ],
+    position: Annotated[
+        float | None,
+        "Order key. Omit to append at the end. Use a midpoint to insert "
+        "between two existing slides (e.g. 1.5 between 1.0 and 2.0).",
+    ] = None,
+    notes: Annotated[
+        str | None,
+        "Speaker notes — what the presenter should SAY aloud when they "
+        "reach this slide. 2-4 sentences of plain prose, written in the "
+        "presenter's voice (first or second person). NOT a label like "
+        "'Title slide' or a summary like 'Trend 1: deep agents'. Mention "
+        "what to emphasize, what to skip, and the transition to the next "
+        "slide. Example: 'Open with the contrast — old pattern was a "
+        "single LLM call, new pattern is a stateful agent. Bridgewater "
+        "Pat is the strongest example here; spend 30 seconds on him. "
+        "Set up the next slide by framing what this means for insurers.'",
+    ] = None,
+) -> dict[str, Any]:
+    """Create a new slide. Returns the created slide's metadata."""
+    return await create_slide_via_api(
+        project_id,
+        title=title,
+        html_content=html_content,
+        position=position,
+        notes=notes,
+    )
+
+
+@tool
+async def update_slide(
+    project_id: Annotated[str, "Project UUID."],
+    slide_id: Annotated[str, "Slide UUID."],
+    title: Annotated[str | None, "New title, or null to leave unchanged."] = None,
+    html_content: Annotated[str | None, "New HTML body, or null to leave unchanged."] = None,
+    position: Annotated[float | None, "New position, or null to leave unchanged."] = None,
+    notes: Annotated[
+        str | None,
+        "New speaker notes (presenter script, 2-4 sentences, in the "
+        "presenter's voice — see `add_slide` for the full guidance), or "
+        "null to leave unchanged.",
+    ] = None,
+) -> dict[str, Any]:
+    """Patch any subset of {title, html_content, position, notes} on a slide.
+
+    Pass only the fields you want to change. To rewrite the slide's body,
+    fetch it first with `get_slide` so your replacement is informed by the
+    current content.
+    """
+    return await update_slide_via_api(
+        project_id,
+        slide_id,
+        title=title,
+        html_content=html_content,
+        position=position,
+        notes=notes,
+    )
+
+
+@tool
+async def delete_slide(
+    project_id: Annotated[str, "Project UUID."],
+    slide_id: Annotated[str, "Slide UUID."],
+) -> dict[str, str]:
+    """Remove a slide permanently (its row AND its HTML file).
+
+    Confirm with the user before destructive deletes — there's no undo.
+    """
+    await delete_slide_via_api(project_id, slide_id)
+    return {"status": "deleted", "slide_id": slide_id}
+
+
+@tool
+async def reorder_slides(
+    project_id: Annotated[str, "Project UUID."],
+    slide_ids: Annotated[
+        list[str],
+        "Slide UUIDs in the desired final order. Slides not in the list "
+        "get pushed to the end (relative order preserved).",
+    ],
+) -> list[dict[str, Any]]:
+    """Bulk-reorder the deck. Returns the new ordered list."""
+    return await reorder_slides_via_api(project_id, slide_ids)
+
+
+# ─── Semantic search over the project's image-analysis corpus ─────────────
+
+
+@tool
+async def search_image_analyses(
+    project_id: Annotated[str, "Project UUID."],
+    query: Annotated[
+        str,
+        "Plain-English description of the photo the user is referring to. "
+        "Don't include 'find a photo of' or similar — just describe what's "
+        "in it. E.g. 'Uber blowing up their Claude budget' or 'bar chart of "
+        "LLM costs by provider'.",
+    ],
+    k: Annotated[int, "How many ranked matches to return (1-25)."] = 5,
+) -> str:
+    """Find one of the user's uploaded conference PHOTOS by description.
+
+    Inputs to this project are user-uploaded photos (slide photos,
+    screenshots, whiteboards, vendor booths, candids). This tool searches
+    THAT corpus — not the agent's output deck slides (use `list_slides`
+    for those). Use it whenever the user references a photo vaguely
+    ("the one with…", "the photo that showed…", "remember when we saw…").
+
+    Returns top-k matches as Markdown bullets with cosine similarity,
+    caption, and a snippet of the visual summary. Scores: 0.7+ = strong
+    match, 0.5-0.7 = loose topical, <0.5 = noise.
+
+    Returned `artifact_id` lets you drill in further — pass it to
+    `add_slide` to embed the photo as a deck slide, or quote
+    `visual_summary` in your reply.
+    """
+    hits = await search_image_analyses_via_api(project_id, query, k)
+    if not hits:
+        return (
+            "No matches. Possible causes: no embeddings exist yet "
+            "(operator: run `uv run python scripts/backfill_embeddings.py`), "
+            "or the corpus is empty for this project."
+        )
+    lines = [f"Top {len(hits)} matches for {query!r}:"]
+    for h in hits:
+        title = h["caption"] or "(no title)"
+        summary = (h["visual_summary"] or "")[:140].replace("\n", " ")
+        lines.append(
+            f"- **cos={h['score']:.3f}** · {title}\n"
+            f"    artifact_id: `{h['artifact_id']}`\n"
+            f"    {summary}"
+        )
+    return "\n".join(lines)
+
+
+# ─── Design style catalog (VoltAgent/awesome-design-md, filesystem-backed) ─
+
+
+@tool
+async def list_design_styles() -> str:
+    """List the design-style catalog (brand name + one-line description).
+
+    Use this when the user asks "what design styles do you have?" or when
+    you need to confirm a brand name exists before calling
+    `apply_design_style`. Returns Markdown bullets — one per entry, e.g.:
+
+        - **airbnb** — A warm, generous consumer marketplace...
+        - **stripe** — Developer-first fintech with vibrant violet accents...
+    """
+    styles = await list_design_styles_via_api()
+    if not styles:
+        return (
+            "No design styles are loaded. Operator: run "
+            "`make sync-design-styles` (or rebuild the container image) "
+            "to populate the catalog from VoltAgent/awesome-design-md."
+        )
+    return "\n".join(f"- **{s['name']}** — {s['description']}" for s in styles)
+
+
+@tool
+async def apply_design_style(
+    name: Annotated[
+        str,
+        "Brand/style name from the catalog (lowercase, e.g. 'airbnb', "
+        "'stripe', 'linear', 'notion'). Use `list_design_styles` first "
+        "if you're not sure of the exact name.",
+    ],
+) -> str:
+    """Load a brand's design spec (color palette + typography + layout).
+
+    Returns the raw DESIGN.md content (YAML frontmatter + prose) sourced
+    from VoltAgent/awesome-design-md. Use the returned `colors:` tokens
+    and `typography:` rules when generating slide HTML for every
+    SUBSEQUENT `add_slide` / `update_slide` call — inline them as CSS
+    variables and matching font stacks in each slide's `<style>` block.
+
+    Going-forward only: do NOT rewrite existing slides unless the user
+    explicitly asks ("rewrite slide 3 in Stripe style"). If the user
+    later names a different style, call this again to load the new spec
+    and apply it to NEW slides from that point on.
+
+    Returns a friendly error message (not an exception) when the name
+    isn't in the catalog so you can surface it to the user and suggest
+    they call `list_design_styles`.
+    """
+    content = await get_design_style_via_api(name)
+    if content is None:
+        return (
+            f"Design style {name!r} is not in the catalog. "
+            "Call `list_design_styles` to see what's available, then "
+            "retry with one of those names."
+        )
+    return content
 
 
 # ─── Skill execution (PR8b) ───────────────────────────────────────────────

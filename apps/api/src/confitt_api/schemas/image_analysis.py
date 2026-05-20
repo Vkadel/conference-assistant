@@ -22,7 +22,7 @@ class ImageAnalysisResponse(BaseModel):
     run_id: UUID | None
     attempt_number: int
     raw_text: str
-    slide_title: str | None
+    caption: str | None
     bullets: list[Any] = Field(default_factory=list)
     layout: str
     visual_summary: str
@@ -49,7 +49,7 @@ class ImageAnalysisCreateRequest(BaseModel):
     vfs_path: str | None = None
     run_id: UUID | None = None
     raw_text: str
-    slide_title: str | None = None
+    caption: str | None = None
     bullets: list[Any] = Field(default_factory=list)
     layout: str
     visual_summary: str
@@ -67,7 +67,7 @@ class ImageAnalysisEditRequest(BaseModel):
     """
 
     raw_text: str | None = None
-    slide_title: str | None = None
+    caption: str | None = None
     bullets: list[Any] | None = None
     layout: str | None = None
     visual_summary: str | None = None
@@ -80,3 +80,25 @@ class ImageAnalysisRedoRequest(BaseModel):
     """User-side POST body when triggering a redo with optional hint."""
 
     hint: str | None = None
+
+
+class ImageAnalysisSearchRequest(BaseModel):
+    """POST body for vector-search over a project's image analyses."""
+
+    query: str
+    k: int = Field(default=5, ge=1, le=25)
+
+
+class ImageAnalysisSearchHit(BaseModel):
+    """One ranked match from the image-analysis vector search.
+
+    `score` is cosine similarity in [-1, 1]; for the L2-normalized vectors
+    bge-base produces, values typically land in [0, 1] with 0.7+ being
+    a strong match and 0.5+ a loose topical match.
+    """
+
+    artifact_id: UUID
+    analysis_id: UUID
+    caption: str | None
+    visual_summary: str
+    score: float

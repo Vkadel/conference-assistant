@@ -20,6 +20,76 @@ async def create_thread() -> str:
     return str(thread["thread_id"])
 
 
+# ─── Fire-and-forget run creation (REST polling path) ─────────────────────
+#
+# `stream_run` below is one SDK call that BOTH creates the run AND streams
+# events; closing the connection cancels the run. For the REST polling
+# transport we instead want:
+#
+#   1. `runs.create` — fire the run, return immediately with a run_id. The
+#      agent keeps running inside `langgraph dev` independent of any HTTP
+#      client.
+#   2. `runs.join_stream(cancel_on_disconnect=False)` — observe an
+#      already-running run. A background task on the API side reads this
+#      and writes transcript rows; if it's killed and respawned, the run
+#      keeps running and the new observer picks up from where the SDK is.
+#
+# The SSE handlers (below) still use `stream_run` etc. — they're unchanged
+# for backward compat.
+
+
+async def create_run(
+    thread_id: str,
+    *,
+    input_payload: dict[str, Any] | None = None,
+    command: dict[str, Any] | None = None,
+) -> str:
+    """Start a run on `thread_id` without holding the connection.
+
+    Pass `input_payload` for a fresh turn (initial run / chat message);
+    pass `command={"resume": ...}` to resume a paused run. Returns the
+    langgraph run id, which the caller passes to `join_stream` from a
+    background task.
+    """
+    from langgraph_sdk import get_client  # noqa: PLC0415
+
+    settings = get_settings()
+    client = get_client(url=settings.langgraph_url)
+    kwargs: dict[str, Any] = {}
+    if input_payload is not None:
+        kwargs["input"] = input_payload
+    if command is not None:
+        kwargs["command"] = command
+    run = await client.runs.create(
+        thread_id=thread_id,
+        assistant_id=settings.langgraph_graph_id,
+        stream_mode=["updates", "messages", "custom"],
+        **kwargs,
+    )
+    return str(run["run_id"])
+
+
+async def join_stream(thread_id: str, lg_run_id: str) -> AsyncIterator[Any]:
+    """Observe an already-started run; survives observer disconnects.
+
+    `cancel_on_disconnect=False` is critical: a closed observer must NOT
+    cancel the underlying run. The background drain task is allowed to
+    die (e.g. uvicorn --reload) and a new observer can join the same
+    stream later without losing events.
+    """
+    from langgraph_sdk import get_client  # noqa: PLC0415
+
+    settings = get_settings()
+    client = get_client(url=settings.langgraph_url)
+    async for event in client.runs.join_stream(
+        thread_id=thread_id,
+        run_id=lg_run_id,
+        cancel_on_disconnect=False,
+        stream_mode=["updates", "messages", "custom"],
+    ):
+        yield event
+
+
 async def stream_run(
     thread_id: str,
     input_payload: dict[str, Any],
@@ -71,6 +141,42 @@ async def resume_run(
         thread_id=thread_id,
         assistant_id=settings.langgraph_graph_id,
         command={"resume": user_response},
+        stream_mode=["updates", "messages", "custom"],
+    ):
+        yield event
+
+
+async def stream_chat_message(
+    thread_id: str,
+    user_message: str,
+) -> AsyncIterator[Any]:
+    """Send a free-form user message and stream the agent's response.
+
+    Used by the chat-driven deck authoring flow: each user turn becomes a
+    new LangGraph run on the existing thread, with the user's text
+    appended as a fresh HumanMessage. The orchestrator's state
+    (image_analyses, transcripts, prior chat history) is preserved by
+    the thread's checkpoint.
+
+    Args:
+        thread_id: The LangGraph thread that's been carrying this chat.
+        user_message: Plain-text body of the user's reply.
+
+    Yields:
+        Raw SDK event objects from the new run.
+    """
+    from langgraph_sdk import get_client  # noqa: PLC0415
+
+    settings = get_settings()
+    client = get_client(url=settings.langgraph_url)
+    # The SDK's `input` parameter has a tighter declared type than what the
+    # LangGraph runtime actually accepts (dicts of arbitrary shape land in
+    # state). Cast to Any to thread the message through verbatim.
+    chat_input: Any = {"messages": [{"role": "user", "content": user_message}]}
+    async for event in client.runs.stream(
+        thread_id=thread_id,
+        assistant_id=settings.langgraph_graph_id,
+        input=chat_input,
         stream_mode=["updates", "messages", "custom"],
     ):
         yield event

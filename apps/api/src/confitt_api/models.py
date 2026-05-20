@@ -10,6 +10,7 @@ from datetime import date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -266,7 +267,11 @@ class ImageAnalysis(Base):
     )
     attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     raw_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    slide_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Caption text Haiku extracts from the photo. For photos OF slides, this
+    # is the slide's visual title; for screenshots, the headline; for candid
+    # or non-text-bearing photos, NULL. Renamed from `slide_title` in 0009 —
+    # inputs are photos, not slides.
+    caption: Mapped[str | None] = mapped_column(Text, nullable=True)
     bullets: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
     layout: Mapped[str] = mapped_column(String(64), nullable=False, default="mixed")
     visual_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -279,6 +284,13 @@ class ImageAnalysis(Base):
     superseded_by: Mapped[UUID | None] = mapped_column(
         PgUUID(as_uuid=True),
         ForeignKey("image_analyses.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # 768-dim embedding from bge-base-en-v1.5 over (title + summary + bullets
+    # + raw_text). Computed at create/edit/redo time. NULL until embedding
+    # service runs; the backfill script fills NULLs for pre-existing rows.
+    embedding: Mapped[list[float] | None] = mapped_column(
+        Vector(768),
         nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
@@ -337,4 +349,41 @@ class SearchResult(Base):
         DateTime(timezone=True),
         nullable=False,
         server_default=func.now(),
+    )
+
+
+class DeckSlide(Base):
+    """One slide in a project's deck.
+
+    Slides are stored as HTML files on the VFS (one per slide, addressed
+    by id), with the DB row carrying the metadata the agent + UI need to
+    list, reorder, and selectively modify them. Position is a float so
+    "insert between A and B" is a single update (no cascading renumber).
+    """
+
+    __tablename__ = "deck_slides"
+
+    id: Mapped[UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    position: Mapped[float] = mapped_column(Float, nullable=False)
+    vfs_path: Mapped[str] = mapped_column(
+        String(1024), nullable=False
+    )  # dev-user/<project_id>/slides/<slide_id>.html
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
     )

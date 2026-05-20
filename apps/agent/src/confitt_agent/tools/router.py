@@ -46,24 +46,12 @@ class ToolDescriptor:
 # (and to future sub-agent tool whitelists) must have a row here.
 
 TOOL_REGISTRY: dict[str, ToolDescriptor] = {
-    "analyze_image": ToolDescriptor(
-        name="analyze_image",
-        effect=EffectClass.READ,
-        sub_agent_whitelist=frozenset({"extraction-agent"}),
-        network=True,  # calls Anthropic
-    ),
     "propose_themes": ToolDescriptor(
         name="propose_themes",
         effect=EffectClass.WRITE_INTERNAL,  # writes to interrupt state, not external surface
         sub_agent_whitelist=None,  # orchestrator-only (per AGENTS.md HITL rule);
         # sub-agents return data, orchestrator decides when to interrupt
         network=False,
-    ),
-    "transcribe_audio": ToolDescriptor(
-        name="transcribe_audio",
-        effect=EffectClass.READ,
-        sub_agent_whitelist=frozenset({"transcribe-agent"}),
-        network=False,  # faster-whisper runs locally on CPU; no API call
     ),
     "web_search": ToolDescriptor(
         name="web_search",
@@ -82,6 +70,48 @@ TOOL_REGISTRY: dict[str, ToolDescriptor] = {
         effect=EffectClass.WRITE_INTERNAL,  # writes to the VFS only
         sub_agent_whitelist=None,  # orchestrator-only — sub-agents return data
         network=False,
+    ),
+    "list_slides": ToolDescriptor(
+        name="list_slides",
+        effect=EffectClass.READ,
+        sub_agent_whitelist=None,  # orchestrator-only (chat-driven authoring)
+        network=False,  # local API call, not external
+    ),
+    "get_slide": ToolDescriptor(
+        name="get_slide",
+        effect=EffectClass.READ,
+        sub_agent_whitelist=None,
+        network=False,
+    ),
+    "add_slide": ToolDescriptor(
+        name="add_slide",
+        effect=EffectClass.WRITE_INTERNAL,  # writes to VFS + DB row
+        sub_agent_whitelist=None,
+        network=False,
+    ),
+    "update_slide": ToolDescriptor(
+        name="update_slide",
+        effect=EffectClass.WRITE_INTERNAL,
+        sub_agent_whitelist=None,
+        network=False,
+    ),
+    "delete_slide": ToolDescriptor(
+        name="delete_slide",
+        effect=EffectClass.WRITE_INTERNAL,
+        sub_agent_whitelist=None,
+        network=False,
+    ),
+    "reorder_slides": ToolDescriptor(
+        name="reorder_slides",
+        effect=EffectClass.WRITE_INTERNAL,
+        sub_agent_whitelist=None,
+        network=False,
+    ),
+    "search_image_analyses": ToolDescriptor(
+        name="search_image_analyses",
+        effect=EffectClass.READ,
+        sub_agent_whitelist=None,  # orchestrator-only — chat-driven recall
+        network=False,  # local API call → local embedding model
     ),
 }
 

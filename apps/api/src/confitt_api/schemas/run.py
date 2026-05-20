@@ -16,3 +16,15 @@ class RunCreateResponse(BaseModel):
     langgraph_thread_id: str
     status: str
     started_at: datetime
+
+
+class RunResponse(BaseModel):
+    """Summary of one agent run, for the project page's runs listing."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    project_id: UUID
+    status: str
+    started_at: datetime
+    finished_at: datetime | None

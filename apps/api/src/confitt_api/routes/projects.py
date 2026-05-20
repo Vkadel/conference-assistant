@@ -4,6 +4,7 @@ Single-user prototype: every request implicitly belongs to
 `settings.user_id`. Multi-tenancy lands with WorkOS in a later phase.
 """
 
+import contextlib
 import hashlib
 import json
 from collections.abc import AsyncIterator
@@ -22,10 +23,16 @@ from .. import agent_client, youtube
 from ..audio import extract_audio_to_wav, is_video
 from ..config import get_settings
 from ..db import SessionLocal, get_session
-from ..heic import heic_to_jpeg, is_heic
+from ..heic import normalize_to_jpeg
 from ..models import AgentRun, Artifact, Interrupt, Project
-from ..schemas import ArtifactResponse, ProjectCreate, ProjectResponse, RunCreateResponse
-from ..transcripts import next_seq_for_run, record_transcript_event
+from ..schemas import (
+    ArtifactResponse,
+    ProjectCreate,
+    ProjectResponse,
+    RunCreateResponse,
+    RunResponse,
+)
+from ..transcripts import collapse_redundant_partials, next_seq_for_run, record_transcript_event
 from ..vfs import LocalVfsBackend
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -39,6 +46,44 @@ def _vfs() -> LocalVfsBackend:
 def _project_prefix(project_id: UUID) -> str:
     settings = get_settings()
     return f"{settings.user_id}/{project_id}"
+
+
+async def _count_photos(session: AsyncSession, project_id: UUID) -> int:
+    """Return how many `photo` artifacts the project already has.
+
+    Used by the photo-cap enforcement on upload + ingest endpoints.
+    """
+    rows = (
+        (
+            await session.execute(
+                select(Artifact).where(Artifact.project_id == project_id, Artifact.kind == "photo")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return len(rows)
+
+
+def _enforce_photo_cap(current: int, incoming: int, limit: int) -> None:
+    """Raise 400 if `current + incoming` would exceed the configured cap.
+
+    The detail string is what the UI surfaces verbatim — keep it
+    actionable (mentions the cap + the stride suggestion for big corpora).
+    """
+    if current + incoming <= limit:
+        return
+    remaining = max(0, limit - current)
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            f"This project already has {current} photo{'s' if current != 1 else ''}; "
+            f"adding {incoming} more would exceed the {limit}-photo cap. "
+            f"{'You can add ' + str(remaining) + ' more.' if remaining else ''} "
+            "For larger corpora, pass `stride: N` (every Nth photo) "
+            "or `limit: N` to /ingest_local_path."
+        ).strip(),
+    )
 
 
 # ─── Project create + read ────────────────────────────────────────────────
@@ -133,9 +178,11 @@ async def upload_artifact(
 ) -> list[ArtifactResponse]:
     """Accept one multipart file upload.
 
-    Photos: HEIC is converted to JPEG. Videos: a WAV audio sibling is
-    extracted via ffmpeg so `transcribe-agent` can pick it up. Returns
-    a list so the video-with-audio case can return both rows.
+    Photos: every format is normalized through `normalize_to_jpeg` so the
+    VFS only ever holds upright, ≤1568-px-edge JPEGs that fit Claude
+    vision's 5 MiB base64 cap. Videos: a WAV audio sibling is extracted
+    via ffmpeg so `transcribe-agent` can pick it up. Returns a list so
+    the video-with-audio case can return both rows.
     """
     project = await session.get(Project, project_id)
     if project is None:
@@ -145,16 +192,19 @@ async def upload_artifact(
     mime = file.content_type or "application/octet-stream"
     filename = file.filename or "unnamed"
 
+    is_a_video = is_video(mime, filename)
+    if not is_a_video:
+        # Photo upload — enforce the per-project cap before writing anything.
+        existing = await _count_photos(session, project_id)
+        _enforce_photo_cap(existing, 1, get_settings().max_photos_per_project)
+
     rows: list[Artifact] = []
-    if is_video(mime, filename):
+    if is_a_video:
         ext = Path(filename).suffix.lower() or ".mp4"
         video_row, audio_row = _write_video_with_audio(project_id, raw, ext, mime)
         rows.extend([video_row, audio_row])
-    elif is_heic(mime, filename):
-        rows.append(_write_photo(project_id, heic_to_jpeg(raw), ".jpg", "image/jpeg"))
     else:
-        ext = Path(filename).suffix.lower() or ".bin"
-        rows.append(_write_photo(project_id, raw, ext, mime))
+        rows.append(_write_photo(project_id, normalize_to_jpeg(raw), ".jpg", "image/jpeg"))
 
     for row in rows:
         session.add(row)
@@ -168,9 +218,20 @@ async def upload_artifact(
 
 
 class IngestLocalPathRequest(BaseModel):
-    """Inbound payload for `POST /api/projects/{id}/ingest_local_path`."""
+    """Inbound payload for `POST /api/projects/{id}/ingest_local_path`.
+
+    `stride` / `limit` sample the photo list temporally so a directory with
+    hundreds of photos can be ingested under the per-project cap. Videos are
+    always ingested in full (audio extracted for transcription) — they don't
+    count against the photo cap and there are typically only one or two
+    talk recordings per conference.
+    """
 
     path: str
+    stride: int = 1
+    """Take every Nth photo (sorted ≈ chronological). Default 1 = take all."""
+    limit: int | None = None
+    """Cap on photos *after* stride. Default None = no extra cap (cap still enforced)."""
 
 
 @router.post(
@@ -187,10 +248,28 @@ async def ingest_local_path(
 
     Faster than drag-drop for the author's first manual runs (per
     `docs/prototype-scope.md` § Upload).
+
+    Sampling: pass `stride > 1` to take every Nth photo (preserves temporal
+    coverage across a multi-day conference; on iOS the filename ordering is
+    chronological enough for this to work). `limit` further caps the result
+    after stride. Videos are always ingested.
     """
     project = await session.get(Project, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="project not found")
+
+    if payload.path.lower().startswith(("http://", "https://")):
+        # `Path("https://…").resolve()` silently produces a cwd-relative absolute
+        # path; reject early so the user gets a useful error instead of a confusing
+        # "not a directory: /.../https:/..." message.
+        raise HTTPException(
+            status_code=400,
+            detail="path looks like a URL; use POST /ingest_youtube for YouTube links",
+        )
+
+    stride = max(1, payload.stride)
+    if payload.limit is not None and payload.limit < 1:
+        raise HTTPException(status_code=400, detail="limit must be >= 1 if provided")
 
     source_dir = Path(payload.path).expanduser().resolve()  # noqa: ASYNC240  # local-dev tool; trio isn't in the stack
     if not source_dir.is_dir():
@@ -198,23 +277,30 @@ async def ingest_local_path(
 
     photo_exts = {".jpg", ".jpeg", ".png", ".heic", ".heif"}
     video_exts = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+
+    all_files = sorted(p for p in source_dir.rglob("*") if p.is_file())
+    all_photos = [p for p in all_files if p.suffix.lower() in photo_exts]
+    all_videos = [p for p in all_files if p.suffix.lower() in video_exts]
+
+    # Apply stride first (preserves temporal distribution across the corpus),
+    # then limit (hard cap after stride). Videos pass through unfiltered.
+    sampled_photos = all_photos[::stride]
+    if payload.limit is not None:
+        sampled_photos = sampled_photos[: payload.limit]
+
+    existing_photos = await _count_photos(session, project_id)
+    _enforce_photo_cap(existing_photos, len(sampled_photos), get_settings().max_photos_per_project)
+
     created: list[Artifact] = []
-    for src in sorted(source_dir.rglob("*")):
-        if not src.is_file():
-            continue
+    for src in sampled_photos:
+        raw = src.read_bytes()
+        created.append(_write_photo(project_id, normalize_to_jpeg(raw), ".jpg", "image/jpeg"))
+    for src in all_videos:
         suffix = src.suffix.lower()
         raw = src.read_bytes()
-
-        if suffix in photo_exts:
-            if suffix in {".heic", ".heif"}:
-                created.append(_write_photo(project_id, heic_to_jpeg(raw), ".jpg", "image/jpeg"))
-            else:
-                mime = f"image/{suffix.lstrip('.')}".replace("image/jpg", "image/jpeg")
-                created.append(_write_photo(project_id, raw, suffix, mime))
-        elif suffix in video_exts:
-            mime = f"video/{suffix.lstrip('.')}"
-            video_row, audio_row = _write_video_with_audio(project_id, raw, suffix, mime)
-            created.extend([video_row, audio_row])
+        mime = f"video/{suffix.lstrip('.')}"
+        video_row, audio_row = _write_video_with_audio(project_id, raw, suffix, mime)
+        created.extend([video_row, audio_row])
 
     for row in created:
         session.add(row)
@@ -317,6 +403,34 @@ async def create_run(
     await session.commit()
     await session.refresh(run)
     return RunCreateResponse.model_validate(run)
+
+
+@router.get(
+    "/{project_id}/runs",
+    response_model=list[RunResponse],
+)
+async def list_runs(
+    project_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[RunResponse]:
+    """List agent runs for this project, newest first.
+
+    The chat-driven UI uses this to detect an active session: if any run
+    has status in `{pending, running}`, the project page offers "Resume
+    chat" instead of "Start chat". Without this guard, clicking the
+    button twice creates parallel runs against the same artifacts.
+    """
+    project = await session.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="project not found")
+
+    stmt = (
+        select(AgentRun)
+        .where(AgentRun.project_id == project_id)
+        .order_by(AgentRun.started_at.desc())
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [RunResponse.model_validate(r) for r in rows]
 
 
 # ─── Deck retrieval (PR8b) ─────────────────────────────────────────────────
@@ -513,6 +627,50 @@ def _normalize_event(event: Any) -> dict[str, Any]:  # noqa: ANN401  # SDK type 
     return {"raw": str(event)}
 
 
+# Keepalive cadence for SSE streams during long sub-agent dispatches.
+# Without this, intermediaries (browser, OS, proxies) decide an idle
+# connection is dead and silently sever it — which is what caused the
+# 5-minute gap we observed in run 496c5cd9's transcript. 8s is well
+# under the typical 30s "no bytes" timeout most stacks enforce.
+_SSE_KEEPALIVE_INTERVAL_S = 8.0
+_KEEPALIVE_SENTINEL: Any = object()
+
+
+async def _with_keepalives(
+    event_iter: AsyncIterator[Any],
+    interval_s: float = _SSE_KEEPALIVE_INTERVAL_S,
+) -> AsyncIterator[Any]:
+    """Wrap an event iterator with periodic keepalive sentinels.
+
+    Emits `_KEEPALIVE_SENTINEL` every `interval_s` seconds when no real
+    event arrives. Real events flow through unchanged.
+
+    Uses `asyncio.shield` so a timeout from `wait_for` doesn't cancel the
+    in-flight `__anext__` — we re-await the same pending task on the next
+    iteration until it produces a value.
+    """
+    import asyncio  # noqa: PLC0415
+
+    iterator = event_iter.__aiter__()
+    next_task: asyncio.Task[Any] = asyncio.create_task(iterator.__anext__())
+    try:
+        while True:
+            try:
+                event = await asyncio.wait_for(asyncio.shield(next_task), timeout=interval_s)
+            except TimeoutError:
+                yield _KEEPALIVE_SENTINEL
+                continue
+            except StopAsyncIteration:
+                return
+            yield event
+            next_task = asyncio.create_task(iterator.__anext__())
+    finally:
+        if not next_task.done():
+            next_task.cancel()
+            with contextlib.suppress(BaseException):
+                await next_task
+
+
 async def _stream_events_to_sse(
     session: AsyncSession,
     run: AgentRun,
@@ -523,10 +681,17 @@ async def _stream_events_to_sse(
     For each event: write a transcript row, detect interrupts (writing an
     `Interrupt` row + emitting a typed SSE `interrupt` event), then emit
     the raw event itself for the client.
+
+    Wraps `event_iter` with `_with_keepalives` so the SSE connection stays
+    alive during long sub-agent dispatch windows. Keepalives are NOT
+    persisted to the transcript — they're connection padding, not events.
     """
     seq = await next_seq_for_run(session, run.id)
     try:
-        async for event in event_iter:
+        async for event in _with_keepalives(event_iter):
+            if event is _KEEPALIVE_SENTINEL:
+                yield {"event": "keepalive", "data": "{}"}
+                continue
             payload = _normalize_event(event)
             await record_transcript_event(session, run.id, seq, payload)
             seq += 1
@@ -559,7 +724,166 @@ async def _stream_events_to_sse(
         await record_transcript_event(session, run.id, seq, {"event": "error", "detail": str(exc)})
         yield {"event": "error", "data": json.dumps({"detail": str(exc)})}
     finally:
+        # Collapse redundant per-token AI partials before the final commit
+        # — each partial stores the full accumulated text so far, so only
+        # the highest-seq row per message id is non-redundant. Best-effort:
+        # if compaction fails the transcript is still correct, just larger.
+        with contextlib.suppress(Exception):
+            # Compact per-token AI partials before final commit — each
+            # partial stores the full accumulated text, so only the
+            # highest-seq row per message id is non-redundant. Opportunistic:
+            # if it fails the transcript is still correct, just larger.
+            await collapse_redundant_partials(session, run.id)
         await session.commit()
+
+
+async def _record_user_message(
+    session: AsyncSession,
+    run_id: UUID,
+    content: str,
+) -> None:
+    """Persist a user-typed chat turn in `agent_run_transcripts`.
+
+    LangGraph's stream only emits AI + tool messages back, so without this
+    explicit write the transcript never contains the user's own typing.
+    Replays + chat downloads would then show only one side of the
+    conversation. Shape matches what the frontend's `extractMessage` parser
+    expects (a top-level `messages` event with a `type: "human"` message
+    nested in `data`).
+    """
+    seq = await next_seq_for_run(session, run_id)
+    await record_transcript_event(
+        session,
+        run_id,
+        seq,
+        {
+            "event": "messages",
+            "data": {
+                "type": "human",
+                "content": content,
+                "id": f"user-typed-{seq}",
+            },
+        },
+    )
+    await session.commit()
+
+
+# ─── REST polling path (#18, #19) ─────────────────────────────────────────
+#
+# Background drain task: observe an already-started langgraph run, persist
+# every event to `agent_run_transcripts` + record interrupts. No yielding,
+# no HTTP client to disconnect — the client side polls the trajectory
+# endpoint instead. This is what makes the REST transport robust to
+# silently-dropped SSE connections (see task #17).
+
+
+async def _drain_run_to_transcript(
+    api_run_id: UUID,
+    thread_id: str,
+    lg_run_id: str,
+) -> None:
+    """Consume a langgraph run's event stream and write transcript rows.
+
+    Spawned as `asyncio.create_task` by the REST start/resume/messages
+    endpoints. Uses its own DB session because the caller's HTTP request
+    has long since returned. Commits after each event so a parallel
+    `/trajectory?since=N` poller sees fresh data within milliseconds.
+
+    On crash: the run is marked `failed` and a synthetic error event lands
+    in the transcript so the UI can surface it through the same code path
+    as live error events.
+    """
+    async with SessionLocal() as session:
+        run = await session.get(AgentRun, api_run_id)
+        if run is None:
+            return
+        seq = await next_seq_for_run(session, api_run_id)
+        try:
+            async for event in agent_client.join_stream(thread_id, lg_run_id):
+                payload = _normalize_event(event)
+                await record_transcript_event(session, api_run_id, seq, payload)
+                seq += 1
+                envelope = _detect_interrupt(payload)
+                if envelope is not None:
+                    kind = _interrupt_kind(envelope)
+                    interrupt = Interrupt(run_id=api_run_id, kind=kind, prompt_jsonb=envelope)
+                    session.add(interrupt)
+                    await session.flush()
+                    # Inject a synthetic "interrupt" event into the transcript so
+                    # the REST poller can reconstruct interrupts from trajectory
+                    # alone, without needing a separate /interrupts endpoint.
+                    seq_interrupt = seq
+                    seq += 1
+                    await record_transcript_event(
+                        session,
+                        api_run_id,
+                        seq_interrupt,
+                        {
+                            "event": "interrupt",
+                            "data": {
+                                "interrupt_id": str(interrupt.id),
+                                "kind": kind,
+                                "payload": envelope,
+                            },
+                        },
+                    )
+                await session.commit()
+            run.status = "succeeded"
+        except Exception as exc:  # broad: drain must not crash the worker
+            run.status = "failed"
+            await record_transcript_event(
+                session,
+                api_run_id,
+                seq,
+                {"event": "error", "data": {"detail": str(exc)}},
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                # Same compaction as the SSE drain — see comment above.
+                await collapse_redundant_partials(session, api_run_id)
+            await session.commit()
+
+
+def _build_initial_input(
+    project_id: UUID,
+    run_id: UUID,
+    project: Project,
+    artifact_rows: list[Artifact],
+) -> dict[str, Any]:
+    """Shape the orchestrator's first user message + state seeds.
+
+    Pulled out of the SSE handler so the REST `/start` endpoint and the
+    legacy SSE `/events` endpoint produce identical agent inputs.
+    """
+    photo_artifact_ids = [str(a.id) for a in artifact_rows if a.kind == "photo"]
+    audio_artifact_ids = [str(a.id) for a in artifact_rows if a.kind == "audio"]
+    project_meta = {
+        "id": str(project_id),
+        "name": project.name,
+        "year": project.year,
+        "audience_profile": project.audience_profile,
+    }
+    return {
+        "project_id": str(project_id),
+        "photo_artifact_ids": photo_artifact_ids,
+        "audio_artifact_ids": audio_artifact_ids,
+        "messages": [
+            {
+                "role": "user",
+                "content": (
+                    "Image analyses and transcripts have already been "
+                    "extracted server-side and are available in "
+                    "state['image_analyses'] and state['transcripts']. "
+                    "Find external coverage, propose themes, gather "
+                    "evidence, synthesize insights, and compose the deck.\n"
+                    f"project (JSON): {json.dumps(project_meta)}\n"
+                    f"run_id: {run_id}\n"
+                    f"photo_artifact_ids (JSON): {json.dumps(photo_artifact_ids)}\n"
+                    f"audio_artifact_ids (JSON): {json.dumps(audio_artifact_ids)}"
+                ),
+            }
+        ],
+    }
 
 
 @router.get("/{project_id}/runs/{run_id}/events")
@@ -586,8 +910,8 @@ async def stream_run_events(
                 .scalars()
                 .all()
             )
-            photo_paths = [a.vfs_path for a in artifact_rows if a.kind == "photo"]
-            audio_paths = [a.vfs_path for a in artifact_rows if a.kind == "audio"]
+            photo_artifact_ids = [str(a.id) for a in artifact_rows if a.kind == "photo"]
+            audio_artifact_ids = [str(a.id) for a in artifact_rows if a.kind == "audio"]
 
             run.status = "running"
             await session.commit()
@@ -603,17 +927,30 @@ async def stream_run_events(
                 "year": project.year,
                 "audience_profile": project.audience_profile,
             }
+            # The DeterministicETLMiddleware reads `project_id`,
+            # `photo_artifact_ids`, and `audio_artifact_ids` from initial
+            # state at run start, calls the API's ETL endpoints in parallel,
+            # and stashes `image_analyses` + `transcripts` back into state
+            # before the orchestrator's first LLM turn. The user message
+            # references those state keys so the orchestrator knows where
+            # to find the extracted content.
             input_payload = {
+                "project_id": str(project_id),
+                "photo_artifact_ids": photo_artifact_ids,
+                "audio_artifact_ids": audio_artifact_ids,
                 "messages": [
                     {
                         "role": "user",
                         "content": (
-                            "Extract text from slides, transcribe audio, find external "
-                            "coverage, and propose themes.\n"
+                            "Image analyses and transcripts have already been "
+                            "extracted server-side and are available in "
+                            "state['image_analyses'] and state['transcripts']. "
+                            "Find external coverage, propose themes, gather "
+                            "evidence, synthesize insights, and compose the deck.\n"
                             f"project (JSON): {json.dumps(project_meta)}\n"
                             f"run_id: {run_id}\n"
-                            f"photo_paths (JSON): {json.dumps(photo_paths)}\n"
-                            f"audio_paths (JSON): {json.dumps(audio_paths)}"
+                            f"photo_artifact_ids (JSON): {json.dumps(photo_artifact_ids)}\n"
+                            f"audio_artifact_ids (JSON): {json.dumps(audio_artifact_ids)}"
                         ),
                     }
                 ],
@@ -756,3 +1093,182 @@ async def resume_run_route(
                 yield sse_event
 
     return EventSourceResponse(_gen())
+
+
+class ChatMessageRequest(BaseModel):
+    """One free-form user message into the chat-driven deck-authoring loop."""
+
+    content: str
+
+
+@router.post("/{project_id}/runs/{run_id}/messages")
+async def send_chat_message(
+    project_id: UUID,
+    run_id: UUID,
+    payload: ChatMessageRequest,
+) -> EventSourceResponse:
+    """Append a user message to the chat thread and stream the agent's reply.
+
+    Differs from `/resume` in that the run isn't necessarily paused on an
+    interrupt — we're just continuing a conversation. The LangGraph SDK
+    creates a fresh run on the same thread, the orchestrator's state +
+    prior message history are preserved by the thread checkpoint.
+    """
+
+    async def _gen() -> AsyncIterator[dict[str, str]]:
+        async with SessionLocal() as session:
+            run = await session.get(AgentRun, run_id)
+            if run is None or run.project_id != project_id:
+                yield {"event": "error", "data": json.dumps({"detail": "run not found"})}
+                return
+
+            # Record the user's typed message BEFORE forwarding to LangGraph.
+            # LangGraph won't emit it back through the stream, so this is the
+            # only chance to capture it for transcript replay + chat download.
+            await _record_user_message(session, run.id, payload.content)
+            run.status = "running"
+            await session.commit()
+
+            async for sse_event in _stream_events_to_sse(
+                session,
+                run,
+                agent_client.stream_chat_message(run.langgraph_thread_id, payload.content),
+            ):
+                yield sse_event
+
+    return EventSourceResponse(_gen())
+
+
+# ─── REST polling endpoints (parallel to /events, /resume, /messages) ──────
+#
+# Each endpoint kicks off the run on `langgraph dev` via `runs.create`,
+# spawns `_drain_run_to_transcript` as a background task on the API
+# process, and returns 200 immediately. The client polls
+# `GET /api/admin/runs/{rid}/trajectory?since={seq}` to observe events,
+# and `GET /api/projects/{pid}/runs/{rid}` to know when the run finishes.
+
+
+class RunStartResponse(BaseModel):
+    """Response shape for the three /start, /resume-async, /messages-async POSTs."""
+
+    ok: bool
+    run_id: UUID
+    langgraph_run_id: str
+
+
+async def _kick_off_drain(api_run_id: UUID, thread_id: str, lg_run_id: str) -> None:
+    """Spawn the background drain task. Separate function so unit tests can patch."""
+    import asyncio  # noqa: PLC0415  # local-only
+
+    asyncio.create_task(  # noqa: RUF006  # fire-and-forget intentional
+        _drain_run_to_transcript(api_run_id, thread_id, lg_run_id)
+    )
+
+
+@router.get("/{project_id}/runs/{run_id}", response_model=RunResponse)
+async def get_run(
+    project_id: UUID,
+    run_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> RunResponse:
+    """Return one run's metadata (status, thread_id, timestamps).
+
+    The REST poller hits this to know when a run flips from `running` to
+    `succeeded`/`failed`/`paused` so it can stop polling.
+    """
+    run = await session.get(AgentRun, run_id)
+    if run is None or run.project_id != project_id:
+        raise HTTPException(status_code=404, detail="run not found")
+    return RunResponse.model_validate(run)
+
+
+@router.post("/{project_id}/runs/{run_id}/start", response_model=RunStartResponse)
+async def start_run_rest(
+    project_id: UUID,
+    run_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> RunStartResponse:
+    """REST-transport equivalent of opening `/events` SSE.
+
+    Kicks off the agent on `langgraph dev` without holding a stream open,
+    and spawns a background drain task that writes transcript rows. The
+    client polls `/trajectory?since=N` to observe.
+    """
+    run = await session.get(AgentRun, run_id)
+    if run is None or run.project_id != project_id:
+        raise HTTPException(status_code=404, detail="run not found")
+    project = await session.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    if run.status == "running":
+        raise HTTPException(
+            status_code=409,
+            detail="run is already running — call /trajectory to observe",
+        )
+
+    artifact_rows = list(
+        (await session.execute(select(Artifact).where(Artifact.project_id == project_id)))
+        .scalars()
+        .all()
+    )
+
+    run.status = "running"
+    await session.commit()
+
+    input_payload = _build_initial_input(project_id, run_id, project, artifact_rows)
+    lg_run_id = await agent_client.create_run(run.langgraph_thread_id, input_payload=input_payload)
+    await _kick_off_drain(run.id, run.langgraph_thread_id, lg_run_id)
+    return RunStartResponse(ok=True, run_id=run.id, langgraph_run_id=lg_run_id)
+
+
+@router.post("/{project_id}/runs/{run_id}/resume-async", response_model=RunStartResponse)
+async def resume_run_rest(
+    project_id: UUID,
+    run_id: UUID,
+    payload: ResumeRequest,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> RunStartResponse:
+    """REST-transport equivalent of `/resume` — resume a paused run, no stream."""
+    run = await session.get(AgentRun, run_id)
+    if run is None or run.project_id != project_id:
+        raise HTTPException(status_code=404, detail="run not found")
+    interrupt = await session.get(Interrupt, payload.interrupt_id)
+    if interrupt is None or interrupt.run_id != run_id:
+        raise HTTPException(status_code=404, detail="interrupt not found")
+
+    interrupt.response_jsonb = payload.response
+    interrupt.resolved_at = datetime.now(UTC)
+    run.status = "running"
+    await session.commit()
+
+    translated = _translate_resume_response(payload.response, interrupt)
+    lg_run_id = await agent_client.create_run(
+        run.langgraph_thread_id, command={"resume": translated}
+    )
+    await _kick_off_drain(run.id, run.langgraph_thread_id, lg_run_id)
+    return RunStartResponse(ok=True, run_id=run.id, langgraph_run_id=lg_run_id)
+
+
+@router.post("/{project_id}/runs/{run_id}/messages-async", response_model=RunStartResponse)
+async def send_chat_message_rest(
+    project_id: UUID,
+    run_id: UUID,
+    payload: ChatMessageRequest,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> RunStartResponse:
+    """REST-transport equivalent of `/messages` — append a user turn, no stream."""
+    run = await session.get(AgentRun, run_id)
+    if run is None or run.project_id != project_id:
+        raise HTTPException(status_code=404, detail="run not found")
+
+    # Record the user's typed message BEFORE forwarding to LangGraph.
+    # LangGraph won't emit it back through the stream, so this is the only
+    # chance to capture it for transcript replay + chat download.
+    await _record_user_message(session, run.id, payload.content)
+    run.status = "running"
+    await session.commit()
+
+    chat_input: dict[str, Any] = {"messages": [{"role": "user", "content": payload.content}]}
+    lg_run_id = await agent_client.create_run(run.langgraph_thread_id, input_payload=chat_input)
+    await _kick_off_drain(run.id, run.langgraph_thread_id, lg_run_id)
+    return RunStartResponse(ok=True, run_id=run.id, langgraph_run_id=lg_run_id)

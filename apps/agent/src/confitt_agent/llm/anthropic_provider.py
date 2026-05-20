@@ -1,13 +1,17 @@
 """Concrete `AnthropicProvider` — wraps `ChatAnthropic` from langchain-anthropic.
 
-PR1 shipped the Protocol + the pinned model-ID constants only. PR2 adds
+PR1 shipped the Protocol + the pinned model-ID constants only. PR2 added
 the first real impl: the `analyze_image` host tool calls this to do
-Claude vision multimodal image analysis.
+Claude vision multimodal image analysis. Every `ChatAnthropic` built here
+shares a module-level token-bucket rate limiter so the orchestrator and
+its sub-agents respect Anthropic's org-wide tokens-per-minute cap
+collectively, not each in isolation.
 """
 
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
+from .factory import anthropic_limiter
 from .provider import DEFAULT_MODEL_ID
 
 if TYPE_CHECKING:
@@ -31,7 +35,12 @@ class AnthropicProvider:
 
         # Strip the `anthropic:` provider prefix used in init_chat_model strings.
         model_name = self._model_id.removeprefix("anthropic:")
-        return ChatAnthropic(model_name=model_name, timeout=60, stop=None)
+        return ChatAnthropic(
+            model_name=model_name,
+            timeout=60,
+            stop=None,
+            rate_limiter=anthropic_limiter(),
+        )
 
 
 @lru_cache(maxsize=8)

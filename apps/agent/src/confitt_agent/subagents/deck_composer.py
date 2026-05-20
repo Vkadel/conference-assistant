@@ -40,6 +40,13 @@ ACTION: produce a `DeckOutline` JSON for the html-build skill. Specifically:
     carrying through claim / audience_framing / supporting_evidence_refs /
     open_questions VERBATIM. Do NOT rewrite the framing — the
     insight-synthesizer already tuned it to the audience.
+  - For each section, write `presenter_notes`: 2-4 sentences of plain
+    prose, in the presenter's voice, that the speaker can read or
+    paraphrase ALOUD when they reach this slide. Be specific about what
+    to emphasize, which evidence to lean on, and how to transition.
+    Do NOT just restate the claim — the slide body already does that.
+    A good test: could the presenter pick up these notes mid-deck and
+    know what to say next without rereading the slide?
 
 OUTPUT: respond with ONLY a JSON object in this exact shape:
   {
@@ -50,7 +57,8 @@ OUTPUT: respond with ONLY a JSON object in this exact shape:
         "claim": str,
         "audience_framing": str,
         "supporting_evidence_refs": [str, ...],
-        "open_questions": [str, ...]
+        "open_questions": [str, ...],
+        "presenter_notes": str
       },
       ...
     ]

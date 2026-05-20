@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from langsmith import traceable
 
 # Accepts standard watch URLs, youtu.be short links, shorts/, and embed/.
 _YOUTUBE_VIDEO_ID_RE = re.compile(
@@ -36,6 +37,7 @@ def extract_video_id(url: str) -> str:
     return match.group(1)
 
 
+@traceable(run_type="tool", name="ingest.youtube_download_audio")
 def download_audio(url: str, output_dir: Path) -> Path:
     """Download the best audio track of `url` into `output_dir` as WAV.
 

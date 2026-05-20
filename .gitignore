@@ -134,3 +134,12 @@ pids/
 apps/web/e2e/playwright-report/
 apps/web/test-results/
 apps/web/playwright-report/
+
+# Design-style catalog — pulled from VoltAgent/awesome-design-md via
+# `make sync-design-styles`. Baked into container images at build time
+# in production; never committed to source.
+design-styles/
+
+# Embedding model weights — downloaded via `make sync-embedding-model`.
+# Baked into container images at build time in production; never committed.
+models/

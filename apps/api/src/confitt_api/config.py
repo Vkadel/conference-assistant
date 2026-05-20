@@ -62,6 +62,25 @@ class Settings(BaseSettings):
             "Without this key those endpoints return 500."
         ),
     )
+    max_photos_per_project: int = Field(
+        default=50,
+        description=(
+            "Hard cap on `photo` artifacts per project. Beyond this, "
+            "Anthropic vision rate limits + the ~$5 per-run cost envelope "
+            "from docs/prototype-scope.md start biting. For the full "
+            "~351-photo conference corpus, use stride sampling at ingest time."
+        ),
+    )
+    design_styles_root: str = Field(
+        default="./design-styles",
+        description=(
+            "Filesystem root for the bundled design-style catalog. "
+            "Locally: run `make sync-design-styles` once to populate. "
+            "In containers: the Dockerfile bakes the same path at build "
+            "time. Relative paths are resolved against the repo root so "
+            "the API process can be launched from any cwd."
+        ),
+    )
 
 
 def _sync_anthropic_key_to_environ(settings: Settings) -> None:

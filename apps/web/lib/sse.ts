@@ -3,6 +3,11 @@
  * Browser `EventSource` is GET-only and lacks an init/headers/body API.
  * The native `fetch` + `ReadableStream` works for both and supports
  * cancellation via AbortSignal.
+ *
+ * Idle-timeout: if no event (real OR keepalive) arrives for `idleTimeoutMs`,
+ * the generator throws an `SSEStallError`. The backend emits a `keepalive`
+ * event every ~8s, so a 30s idle timeout flags any genuine connection drop
+ * while tolerating normal sub-agent dispatch gaps.
  */
 
 export type SSEEvent = {
@@ -10,19 +15,44 @@ export type SSEEvent = {
   data: string;
 };
 
+export class SSEStallError extends Error {
+  constructor(idleMs: number) {
+    super(
+      `SSE went silent for ${Math.round(idleMs / 1000)}s — assuming the connection dropped. ` +
+        "The agent is likely still running server-side; reload to resume from the persisted transcript.",
+    );
+    this.name = "SSEStallError";
+  }
+}
+
+const _DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+
 /** Yield server-sent events from a fetch response stream.
  *
  * Yields one {event, data} per `data:` line. Multi-line `data:` continuations
  * are joined per the SSE spec.
  *
- * Throws if the response is not 2xx.
+ * Throws `SSEStallError` if no event arrives for `idleTimeoutMs`.
+ * Throws on non-2xx response.
  */
-export async function* streamSSE(url: string, init?: RequestInit): AsyncGenerator<SSEEvent> {
+export async function* streamSSE(
+  url: string,
+  init?: RequestInit & { idleTimeoutMs?: number },
+): AsyncGenerator<SSEEvent> {
+  const { idleTimeoutMs: idleTimeoutMsOpt, ...fetchInit } = init ?? {};
+  const idleTimeoutMs = idleTimeoutMsOpt ?? _DEFAULT_IDLE_TIMEOUT_MS;
+  const controller = new AbortController();
+  // Preserve the caller's signal if they passed one; otherwise we own it.
+  if (fetchInit.signal) {
+    fetchInit.signal.addEventListener("abort", () => controller.abort(), { once: true });
+  }
+
   const response = await fetch(url, {
-    ...init,
+    ...fetchInit,
+    signal: controller.signal,
     headers: {
       Accept: "text/event-stream",
-      ...(init?.headers ?? {}),
+      ...(fetchInit.headers ?? {}),
     },
   });
   if (!response.ok) {
@@ -46,40 +76,59 @@ export async function* streamSSE(url: string, init?: RequestInit): AsyncGenerato
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      yield* flush();
-      return;
-    }
-    buffer += value;
-
-    // SSE spec: events are delimited by a blank line.
+  // Race each reader.read() against an idle-timeout timer. A keepalive
+  // event from the server resets the timer just like a real event would —
+  // both look like activity from the SSE parser's point of view.
+  try {
     while (true) {
-      const newlineIdx = buffer.indexOf("\n");
-      if (newlineIdx < 0) break;
-
-      const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
-      buffer = buffer.slice(newlineIdx + 1);
-
-      if (line === "") {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const idlePromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new SSEStallError(idleTimeoutMs)), idleTimeoutMs);
+      });
+      let chunk: ReadableStreamReadResult<string>;
+      try {
+        chunk = await Promise.race([reader.read(), idlePromise]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      const { done, value } = chunk;
+      if (done) {
         yield* flush();
-        continue;
+        return;
       }
-      if (line.startsWith(":")) {
-        // Comment / heartbeat — ignore.
-        continue;
+      buffer += value;
+
+      // SSE spec: events are delimited by a blank line.
+      while (true) {
+        const newlineIdx = buffer.indexOf("\n");
+        if (newlineIdx < 0) break;
+
+        const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
+        buffer = buffer.slice(newlineIdx + 1);
+
+        if (line === "") {
+          yield* flush();
+          continue;
+        }
+        if (line.startsWith(":")) {
+          // Comment / heartbeat — ignore.
+          continue;
+        }
+        if (line.startsWith("event:")) {
+          currentEvent = line.slice("event:".length).trim();
+          continue;
+        }
+        if (line.startsWith("data:")) {
+          const data = line.slice("data:".length).replace(/^\s/, "");
+          dataLines.push(data);
+          continue;
+        }
+        // Unknown field — ignore per spec.
       }
-      if (line.startsWith("event:")) {
-        currentEvent = line.slice("event:".length).trim();
-        continue;
-      }
-      if (line.startsWith("data:")) {
-        const data = line.slice("data:".length).replace(/^\s/, "");
-        dataLines.push(data);
-        continue;
-      }
-      // Unknown field — ignore per spec.
     }
+  } catch (err) {
+    // Abort the underlying fetch so we don't leak a connection.
+    controller.abort();
+    throw err;
   }
 }

@@ -20,8 +20,10 @@ INPUT: the orchestrator's user message contains a single JSON object:
   {
     "accepted_themes": [{"index": int, "claim": str}, ...],
     "evidence": {
-      "ocr": <image-analysis JSON keyed by VFS path, from extraction-agent>,
-      "transcripts": <transcripts-per-audio JSON from transcribe-agent>,
+      "ocr": <image-analysis JSON keyed by artifact_id, pre-computed by
+              DeterministicETLMiddleware>,
+      "transcripts": <transcripts-per-audio JSON keyed by artifact_id,
+              pre-computed by DeterministicETLMiddleware>,
       "external": <external_notes JSON from external-search-agent>
     }
   }
