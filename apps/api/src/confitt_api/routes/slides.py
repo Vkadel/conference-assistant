@@ -368,8 +368,17 @@ def _build_export_html(project_name: str, slides: list[tuple[DeckSlide, str]]) -
     titles_json = json.dumps(titles).replace("</", "<\\/")
     notes_json = json.dumps(notes_per_slide).replace("</", "<\\/")
     project_title = html.escape(project_name)
-    script_body = _DECK_EXPORT_SCRIPT_TEMPLATE.replace("__TITLES__", titles_json).replace(
-        "__NOTES__", notes_json
+    # Single-pass substitution. Sequential `.replace("__TITLES__", t).replace("__NOTES__", n)`
+    # would scramble the navigator JS if a slide title legitimately contained
+    # the literal substring `__NOTES__` — the second replace is global and
+    # would mangle the just-substituted titles. `re.sub` with a callback
+    # makes both substitutions in one pass against the template, not against
+    # the user-supplied content.
+    _placeholders = {"__TITLES__": titles_json, "__NOTES__": notes_json}
+    script_body = re.sub(
+        r"__TITLES__|__NOTES__",
+        lambda m: _placeholders[m.group(0)],
+        _DECK_EXPORT_SCRIPT_TEMPLATE,
     )
 
     return (
@@ -710,15 +719,42 @@ async def update_slide(
     payload: SlideUpdateRequest,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> SlideResponse:
-    """Patch any subset of {title, html_content, position, notes}."""
+    """Patch any subset of {title, html_content, position, notes}.
+
+    Field semantics: a key OMITTED from the request body is left
+    untouched. A key set to JSON `null` is honored — for `notes` that
+    clears the field; for the non-nullable fields (title, position,
+    html_content) an explicit null is a 422 (rejecting it here is
+    cleaner than relying on a downstream constraint error).
+    `model_fields_set` distinguishes omitted-vs-null cleanly; the prior
+    `is not None` checks couldn't, so a `notes: null` PATCH was
+    silently dropped — UPDATE never ran, updated_at never advanced,
+    optimistic clients flashed cleared then reverted.
+    """
     slide = await _require_slide(session, project_id, slide_id)
-    if payload.title is not None:
+    fields_set = payload.model_fields_set
+    if "title" in fields_set:
+        if payload.title is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="title cannot be null",
+            )
         slide.title = payload.title
-    if payload.notes is not None:
-        slide.notes = payload.notes
-    if payload.position is not None:
+    if "notes" in fields_set:
+        slide.notes = payload.notes  # explicit null clears the column
+    if "position" in fields_set:
+        if payload.position is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="position cannot be null",
+            )
         slide.position = payload.position
-    if payload.html_content is not None:
+    if "html_content" in fields_set:
+        if payload.html_content is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="html_content cannot be null",
+            )
         _vfs().write(slide.vfs_path, payload.html_content.encode("utf-8"))
     await session.commit()
     await session.refresh(slide)
