@@ -733,7 +733,10 @@ function SlideModal({
               <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-emerald-400">
                 Speaker Notes
               </h2>
-              <NotesEditor projectId={projectId} slide={slide} variant="large" />
+              {/* key={slide.id} forces remount on Prev/Next so optimistic
+                  `pending` and `editing` state don't leak from the previous
+                  slide and overwrite the new slide's notes view. */}
+              <NotesEditor key={slide.id} projectId={projectId} slide={slide} variant="large" />
               <div className="mt-auto pt-4 text-[10px] text-zinc-600">
                 ← prev · → / space next · P toggle · Esc close
               </div>
@@ -748,7 +751,7 @@ function SlideModal({
               sandbox=""
               className="block h-full w-full flex-1 bg-zinc-950"
             />
-            <NotesEditor projectId={projectId} slide={slide} />
+            <NotesEditor key={slide.id} projectId={projectId} slide={slide} />
           </>
         )}
       </div>

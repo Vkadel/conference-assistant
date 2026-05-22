@@ -325,24 +325,43 @@ async def get_trajectory(
         # `payload_jsonb` is `json`; cast for the JSON path lookup. Guard
         # with `jsonb_typeof` so a malformed row (data not an array) is
         # ignored rather than crashing the route.
-        survivor_seqs = text("""
-            SELECT MAX(seq) AS seq
-            FROM agent_run_transcripts
-            WHERE run_id = CAST(:rid AS uuid)
-              AND kind = 'messages/partial'
-              AND jsonb_typeof((payload_jsonb::jsonb) -> 'data') = 'array'
-              AND (payload_jsonb::jsonb -> 'data' -> 0 ->> 'id') IS NOT NULL
-            GROUP BY (payload_jsonb::jsonb -> 'data' -> 0 ->> 'id')
-        """).bindparams(rid=str(run_id))
-        stmt = (
-            select(AgentRunTranscript)
-            .where(AgentRunTranscript.run_id == run_id)
-            .where(
-                (AgentRunTranscript.kind != "messages/partial")
-                | AgentRunTranscript.seq.in_(survivor_seqs)
+        #
+        # Encryption mode: when LANGGRAPH_AES_KEY is set, payload_jsonb
+        # holds `{"_enc":"fernet","ct":"..."}` ciphertext and the JSON
+        # path returns NULL — `survivor_seqs` would be empty, the
+        # `(kind != 'messages/partial') | seq.in_(...)` would degenerate
+        # to dropping every AI text row. Same gap `collapse_redundant_partials`
+        # in transcripts.py documents — proper fix is a plaintext
+        # `message_id` sidecar column. Until then, fall back to including
+        # ALL partials (no compaction) so cold-replay isn't worse than
+        # pre-PR-48 behavior in encrypted deployments.
+        from ..encryption import encryption_enabled  # noqa: PLC0415
+
+        if encryption_enabled():
+            stmt = (
+                select(AgentRunTranscript)
+                .where(AgentRunTranscript.run_id == run_id)
+                .order_by(AgentRunTranscript.seq)
             )
-            .order_by(AgentRunTranscript.seq)
-        )
+        else:
+            survivor_seqs = text("""
+                SELECT MAX(seq) AS seq
+                FROM agent_run_transcripts
+                WHERE run_id = CAST(:rid AS uuid)
+                  AND kind = 'messages/partial'
+                  AND jsonb_typeof((payload_jsonb::jsonb) -> 'data') = 'array'
+                  AND (payload_jsonb::jsonb -> 'data' -> 0 ->> 'id') IS NOT NULL
+                GROUP BY (payload_jsonb::jsonb -> 'data' -> 0 ->> 'id')
+            """).bindparams(rid=str(run_id))
+            stmt = (
+                select(AgentRunTranscript)
+                .where(AgentRunTranscript.run_id == run_id)
+                .where(
+                    (AgentRunTranscript.kind != "messages/partial")
+                    | AgentRunTranscript.seq.in_(survivor_seqs)
+                )
+                .order_by(AgentRunTranscript.seq)
+            )
     else:
         stmt = (
             select(AgentRunTranscript)
