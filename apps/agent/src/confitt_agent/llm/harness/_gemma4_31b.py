@@ -1,0 +1,67 @@
+"""Harness profile for `gemma4:31b` served via Ollama.
+
+Gemma 4 passes the structured tool-call probe cleanly — `content`
+empty, `tool_calls` populated, integer arguments correctly typed. The
+profile here is therefore lighter than the qwen3-coder one: no need
+to explicitly forbid JSON-in-content or XML tag emission because the
+model isn't drifting into those shapes in the first place. Adding
+those negatives can actually backfire — concrete negative examples in
+prompts sometimes prime weaker models to mimic them.
+
+The discipline that DOES help Gemma:
+
+- Confirm the protocol once (state, don't list anti-patterns)
+- Encourage parallel tool calls when independent (Gemma 4 tends to
+  serialize by default — pointing this out reclaims significant wall
+  time on multi-tool turns)
+- Grounded-answer guard against the agent fabricating slides or
+  search hits it hasn't actually fetched
+- Reflect on tool results before next action
+
+Speed note for operators: Gemma 4 generates a `thinking` chain before
+output, so per-call latency is higher than instruct-only models
+(~8 tok/s observed vs ~60 tok/s for qwen3-coder on the same 3090).
+Acceptable for chat-driven editing; painful for heavy multi-step
+skeleton-proposal flows. Consider a smaller fallback for sub-agent
+roles if iteration speed matters.
+"""
+
+from deepagents.profiles.harness.harness_profiles import (
+    HarnessProfile,
+    register_harness_profile,
+)
+
+_KEY = "gemma4:31b"
+
+_SUFFIX = """\
+<tool_call_protocol>
+Emit tool calls via the structured tool-calling API only. The runtime
+parses `message.tool_calls`; your message content should be empty (or
+a brief plain-text note to the user) on turns where you call a tool.
+
+Parallel tool calls when independent: if two reads have no dependency
+on each other, emit both tool_calls in the same turn rather than
+serializing. Sequential is only needed when a later call requires a
+value from an earlier result.
+</tool_call_protocol>
+
+<grounded_answers>
+Do not speculate about the deck, the photo corpus, or any slide
+content without calling the relevant tool first (`list_slides`,
+`get_slide`, `search_image_analyses`). If a tool returns empty or
+doesn't surface what the user described, say so honestly and ask for
+clarification — never fabricate a slide title or photo description.
+</grounded_answers>
+
+<reflect_on_tool_results>
+After each tool result, briefly assess whether it gave you what you
+needed before choosing the next action. If a result is empty,
+malformed, or unexpected, consider whether the arguments were wrong,
+whether a different tool would help, or whether to ask the user —
+don't retry the same call hoping for a different answer.
+</reflect_on_tool_results>"""
+
+
+def register() -> None:
+    """Register the gemma4:31b harness profile with deepagents."""
+    register_harness_profile(_KEY, HarnessProfile(system_prompt_suffix=_SUFFIX))
