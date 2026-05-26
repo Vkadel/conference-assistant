@@ -30,8 +30,10 @@ from ..api_client import (
     create_slide_via_api,
     delete_slide_via_api,
     get_design_style_via_api,
+    get_image_analysis_via_api,
     get_slide_via_api,
     list_design_styles_via_api,
+    list_image_analyses_via_api,
     list_slides_via_api,
     reorder_slides_via_api,
     search_image_analyses_via_api,
@@ -157,14 +159,23 @@ async def fetch_url(
 @tool
 async def list_slides(
     project_id: Annotated[str, "Project UUID — pass from the user-message context."],
+    limit: Annotated[int, "Maximum slides to return (1-200). Default 50."] = 50,
+    offset: Annotated[int, "Skip this many slides for pagination. Default 0."] = 0,
 ) -> list[dict[str, Any]]:
-    """List every slide in the deck, ordered by position.
+    """List slides in the deck, ordered by position.
 
     Use this before editing to see the current deck shape, slide ids, and
     titles. Returns metadata only (no HTML bodies) — call `get_slide` for
     a specific slide's content.
+
+    Pagination defends against unbounded growth: a deck with hundreds of
+    slides would otherwise blow the orchestrator's context window. The
+    default `limit=50` is comfortably above the current prototype's deck
+    sizes (typically ~15 slides); pass a smaller value if you only need
+    a window of the deck.
     """
-    return await list_slides_via_api(project_id)
+    rows = await list_slides_via_api(project_id)
+    return rows[offset : offset + limit]
 
 
 @tool
@@ -274,6 +285,113 @@ async def reorder_slides(
 
 
 # ─── Semantic search over the project's image-analysis corpus ─────────────
+
+# Token-budget guards on the read tools. `_INDEX_CAPTION_MAX_CHARS` keeps
+# each row of `list_artifact_index` to a single line (~20 tokens), so a
+# default page of 20 rows lands under ~2 K tokens regardless of caption
+# length on disk. `_FULL_ANALYSIS_RAW_TEXT_MAX_CHARS` caps the raw-OCR
+# snippet returned by `get_image_analysis`, so a single drill-in tool call
+# is bounded even for photos with multi-page OCR output.
+_INDEX_CAPTION_MAX_CHARS = 80
+_FULL_ANALYSIS_RAW_TEXT_MAX_CHARS = 600
+
+
+@tool
+async def list_artifact_index(
+    project_id: Annotated[str, "Project UUID."],
+    kind: Annotated[
+        str,
+        "Which artifact kind to index: 'photo' (default) or 'audio'. 'all' is "
+        "accepted but currently routes to photos only — audio indexing is a "
+        "follow-up.",
+    ] = "photo",
+    limit: Annotated[int, "Maximum rows to return (1-100). Default 20."] = 20,
+    offset: Annotated[int, "Skip this many rows for pagination. Default 0."] = 0,
+) -> str:
+    """One-line summary per artifact — the at-a-glance read for the project.
+
+    Use this when you need to see what photos / audio are in the project
+    before deciding what to dig into. Returns rows in upload order with a
+    trimmed caption (first ~80 chars) so the whole index stays under ~2 K
+    tokens at the default limit. To pull a full analysis, call
+    `get_image_analysis(artifact_id)`. To find content by topic, call
+    `search_image_analyses(query=...)` instead.
+
+    `kind="audio"` returns an informational message — audio listing is
+    not wired yet; transcripts are accessible via the API directly until
+    a follow-up tool lands.
+    """
+    if kind not in ("photo", "audio", "all"):
+        return f"Invalid kind {kind!r}. Use 'photo', 'audio', or 'all'."
+    if kind == "audio":
+        return (
+            "Audio index not yet implemented. The 3 audio transcripts for this "
+            "project live in `artifact.source_jsonb.transcript` — fetch via "
+            "the API directly until `list_artifact_index(kind='audio')` ships."
+        )
+    rows = await list_image_analyses_via_api(project_id, limit=limit, offset=offset)
+    if not rows:
+        return (
+            f"No photo analyses at offset={offset}. The project may be empty, "
+            "ETL may not have finished, or you've paged past the end."
+        )
+    lines = [f"Photos {offset + 1}-{offset + len(rows)} (kind={kind}):"]
+    for row in rows:
+        caption_full = row.get("caption") or ""
+        caption_short = caption_full[:_INDEX_CAPTION_MAX_CHARS].replace("\n", " ").strip()
+        if len(caption_full) > _INDEX_CAPTION_MAX_CHARS:
+            caption_short += "…"
+        if not caption_short:
+            caption_short = "(no caption)"
+        lines.append(f"- `{row['artifact_id']}` · {caption_short}")
+    if len(rows) == limit:
+        lines.append(f"\n*More rows available — call with `offset={offset + limit}` to continue.*")
+    return "\n".join(lines)
+
+
+@tool
+async def get_image_analysis(
+    project_id: Annotated[str, "Project UUID."],
+    artifact_id: Annotated[
+        str,
+        "Artifact UUID — pick from `list_artifact_index` or `search_image_analyses` output.",
+    ],
+) -> str:
+    """Return one photo's full analysis (caption, bullets, OCR text, summary).
+
+    Use this after `list_artifact_index` or `search_image_analyses` has
+    surfaced a candidate artifact and you need its full content to answer
+    a user question or compose a deck slide. Returns a structured
+    Markdown block; falls back to a clear "not analyzed yet" message if
+    the artifact has no current analysis row.
+    """
+    row = await get_image_analysis_via_api(project_id, artifact_id)
+    if row is None:
+        return (
+            f"No analysis exists for artifact {artifact_id} yet. "
+            "Causes: ETL has not run for this artifact, the artifact failed "
+            "vision OCR, or the artifact is not a photo."
+        )
+    caption = row.get("caption") or "(no caption)"
+    bullets = row.get("bullets") or []
+    raw_text = (row.get("raw_text") or "").strip()
+    visual_summary = (row.get("visual_summary") or "").strip()
+    parts = [
+        f"**Caption:** {caption}",
+        f"**Artifact id:** `{artifact_id}`",
+    ]
+    if bullets:
+        parts.append("**Bullets:**\n" + "\n".join(f"- {b}" for b in bullets))
+    if visual_summary:
+        parts.append(f"**Visual summary:**\n{visual_summary}")
+    if raw_text:
+        snippet = (
+            raw_text
+            if len(raw_text) <= _FULL_ANALYSIS_RAW_TEXT_MAX_CHARS
+            else raw_text[:_FULL_ANALYSIS_RAW_TEXT_MAX_CHARS] + "…"
+        )
+        parts.append(f"**Raw text (OCR):**\n{snippet}")
+    return "\n\n".join(parts)
 
 
 @tool
