@@ -127,22 +127,39 @@ def _build_checkpointer() -> Any | None:  # noqa: ANN401  # AsyncPostgresSaver t
         method and ensures (1) the underlying pool is open and (2) the
         `checkpoint_*` tables exist before delegating. Setup is idempotent
         (CREATE TABLE IF NOT EXISTS) and only runs once per process.
+
+        Lock lifecycle: `asyncio.Lock` instances bind to an event loop on
+        first use, not at creation. Declaring the lock at class-load time
+        (as we did originally) was fine when the lock was used in the
+        same loop that loaded the module — but langgraph dev creates
+        fresh event loops across hot reloads, and the lock bound to a
+        dead loop becomes un-acquirable forever. Hangs the worker silently
+        before any model call. Construct the lock lazily on first
+        `_ensure_ready` so it always binds to the live loop.
         """
 
-        _setup_lock: asyncio.Lock = asyncio.Lock()
+        _setup_lock: asyncio.Lock | None = None
         _setup_done: bool = False
 
         async def _ensure_ready(self) -> None:
             if self._setup_done:
                 return
-            async with self._setup_lock:
-                if self._setup_done:
+            cls = type(self)
+            if cls._setup_lock is None:
+                # First caller per process — create the lock on the live
+                # loop. Race here is OK: the inner _setup_done check
+                # below covers double-init if two coroutines both
+                # construct different locks (rare; only happens before
+                # first acquire returns).
+                cls._setup_lock = asyncio.Lock()
+            async with cls._setup_lock:
+                if cls._setup_done:
                     return
                 inner_pool = self.conn
                 if hasattr(inner_pool, "closed") and inner_pool.closed:
                     await inner_pool.open()
                 await self.setup()
-                type(self)._setup_done = True
+                cls._setup_done = True
                 _log.info("checkpointer: pool open + tables verified")
 
         async def aput(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
