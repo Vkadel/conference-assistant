@@ -32,7 +32,8 @@ from typing import Any
 
 from deepagents import create_deep_agent
 
-from .llm import DEFAULT_MODEL_ID, build_chat_model
+from .llm import build_chat_model
+from .llm.availability import resolve_primary_model_id
 from .middleware import default_middleware
 from .skills_loader import skills_root_str
 from .subagents import (
@@ -462,12 +463,13 @@ _SUBAGENTS: Any = [
 
 _CHECKPOINTER = _build_checkpointer()
 _AGENT_KWARGS: dict[str, Any] = {
-    # Route through the multi-provider factory so the orchestrator honors
-    # the env-overridden CONFITT_DEFAULT_MODEL_ID — including non-Anthropic
-    # prefixes like `ollama:<model>`, `openai:<model>`, `google_genai:...`.
-    # For Anthropic ids the factory still attaches the shared token-bucket
-    # rate limiter (matching the prior hand-rolled ChatAnthropic behavior).
-    "model": build_chat_model(DEFAULT_MODEL_ID),
+    # Primary model is resolved at startup via availability detection —
+    # honors explicit CONFITT_DEFAULT_MODEL_ID (and validates the provider
+    # is reachable, raising loudly if not), otherwise auto-picks from the
+    # first reachable provider in CONFITT_PROVIDER_ORDER. Net effect:
+    # commenting out an API key (or pointing OLLAMA_HOST at an unreachable
+    # box) removes that provider from both primary AND fallback selection.
+    "model": build_chat_model(resolve_primary_model_id()),
     "tools": [
         propose_themes,
         execute_skill_script,
