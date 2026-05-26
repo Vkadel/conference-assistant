@@ -14,7 +14,9 @@ ETL: `DeterministicETLMiddleware` runs server-side OCR + transcription via
 
 from typing import Any
 
-from ..llm.availability import available_fallback_chain
+from ..llm.availability import available_fallback_chain, resolve_primary_model_id
+from ..llm.factory import build_chat_model
+from ..llm.model_configs import get_model_config
 from .etl import DeterministicETLMiddleware
 
 
@@ -29,6 +31,9 @@ def default_middleware() -> list[Any]:
     from langchain.agents.middleware.model_fallback import (  # noqa: PLC0415
         ModelFallbackMiddleware,
     )
+    from langchain.agents.middleware.summarization import (  # noqa: PLC0415
+        SummarizationMiddleware,
+    )
 
     middleware: list[Any] = []
 
@@ -37,14 +42,22 @@ def default_middleware() -> list[Any]:
     # the orchestrator decides what to dispatch.
     middleware.append(DeterministicETLMiddleware())
 
-    # NOTE: `SummarizationMiddleware` is NOT added here. `create_deep_agent`
-    # wires its own copy internally (uses the orchestrator's model — Sonnet
-    # 4.6 — see deepagents/graph.py:create_summarization_middleware). Adding
-    # another instance trips the factory's "remove duplicate middleware
-    # instances" assertion. If we ever want a cheaper-model summarization
-    # pass (Haiku instead of Sonnet), exclude deepagents' default via its
-    # public alias and inject our own; for the prototype the built-in is
-    # fine.
+    # Model-aware summarization. We construct our own instance instead of
+    # leaning on `create_deep_agent`'s auto-injected built-in (which
+    # ignores per-model context budgets — same threshold for qwen3's 40k
+    # window and Sonnet's 1M). The trigger is sized from the registry
+    # so swapping `CONFITT_DEFAULT_MODEL_ID` picks up the right budget.
+    # Each registered harness profile must list `SummarizationMiddleware`
+    # in `excluded_middleware` to drop deepagents' duplicate.
+    primary_id = resolve_primary_model_id()
+    primary_cfg = get_model_config(primary_id)
+    middleware.append(
+        SummarizationMiddleware(
+            model=build_chat_model(primary_id),
+            trigger=("tokens", primary_cfg.summarization_threshold),
+            keep=("messages", 20),
+        )
+    )
 
     fallbacks = available_fallback_chain()
     if fallbacks:

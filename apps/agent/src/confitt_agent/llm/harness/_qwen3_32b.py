@@ -20,6 +20,7 @@ sometimes prime weaker models to mimic them, so we leave them out
 unless a failure mode is observed.
 """
 
+from deepagents.middleware.summarization import _DeepAgentsSummarizationMiddleware
 from deepagents.profiles.harness.harness_profiles import (
     HarnessProfile,
     register_harness_profile,
@@ -76,4 +77,16 @@ don't retry the same call hoping for a different answer.
 
 def register() -> None:
     """Register the qwen3:32b harness profile with deepagents."""
-    register_harness_profile(_KEY, HarnessProfile(system_prompt_suffix=_SUFFIX))
+    register_harness_profile(
+        _KEY,
+        HarnessProfile(
+            system_prompt_suffix=_SUFFIX,
+            # Our `default_middleware()` adds a model-aware
+            # SummarizationMiddleware sized to qwen3's 40k context.
+            # Drop deepagents' default copy so the two don't collide.
+            # Must be the class (not the string "SummarizationMiddleware")
+            # because that name also matches langchain's public class —
+            # ambiguous string lookup would exclude both.
+            excluded_middleware=frozenset({_DeepAgentsSummarizationMiddleware}),
+        ),
+    )

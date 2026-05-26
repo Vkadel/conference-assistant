@@ -26,6 +26,7 @@ skeleton-proposal flows. Consider a smaller fallback for sub-agent
 roles if iteration speed matters.
 """
 
+from deepagents.middleware.summarization import _DeepAgentsSummarizationMiddleware
 from deepagents.profiles.harness.harness_profiles import (
     HarnessProfile,
     register_harness_profile,
@@ -82,4 +83,15 @@ don't retry the same call hoping for a different answer.
 
 def register() -> None:
     """Register the gemma4:31b harness profile with deepagents."""
-    register_harness_profile(_KEY, HarnessProfile(system_prompt_suffix=_SUFFIX))
+    register_harness_profile(
+        _KEY,
+        HarnessProfile(
+            system_prompt_suffix=_SUFFIX,
+            # Our `default_middleware()` adds a model-aware
+            # SummarizationMiddleware sized to gemma's 256k context
+            # (clamped by our 16k `num_ctx` allocation). Drop
+            # deepagents' default copy (class-form — the string
+            # name is ambiguous with langchain's public class).
+            excluded_middleware=frozenset({_DeepAgentsSummarizationMiddleware}),
+        ),
+    )

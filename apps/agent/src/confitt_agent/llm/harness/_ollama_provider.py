@@ -13,6 +13,7 @@ baseline of tool-call discipline to models that would otherwise inherit
 deepagents' Anthropic-shaped defaults.
 """
 
+from deepagents.middleware.summarization import _DeepAgentsSummarizationMiddleware
 from deepagents.profiles.harness.harness_profiles import (
     HarnessProfile,
     register_harness_profile,
@@ -31,4 +32,16 @@ will be treated as prose and discarded.
 
 def register() -> None:
     """Register the provider-wide Ollama harness profile with deepagents."""
-    register_harness_profile(_KEY, HarnessProfile(system_prompt_suffix=_SUFFIX))
+    register_harness_profile(
+        _KEY,
+        HarnessProfile(
+            system_prompt_suffix=_SUFFIX,
+            # Our `default_middleware()` adds a model-aware
+            # SummarizationMiddleware. For unregistered Ollama models
+            # the fallback ModelConfig kicks in (8k window / 5.5k
+            # trigger). Drop deepagents' default copy (class-form —
+            # the string name is ambiguous with langchain's public
+            # class).
+            excluded_middleware=frozenset({_DeepAgentsSummarizationMiddleware}),
+        ),
+    )
