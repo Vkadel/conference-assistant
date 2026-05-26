@@ -2,6 +2,7 @@
 name = "confitt-api"
 version = "0.0.0"
 description = "Confitt FastAPI backend — stateful front-door for the agent."
+license = "MIT"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "fastapi[standard]>=0.115.0",

@@ -8,6 +8,7 @@
 name = "confitt-monorepo"
 version = "0.0.0"
 description = "Confitt monorepo coordinator (Python workspace root)."
+license = "MIT"
 requires-python = ">=3.13,<3.14"
 # This is the workspace root, not a publishable package. Empty deps.
 dependencies = []
