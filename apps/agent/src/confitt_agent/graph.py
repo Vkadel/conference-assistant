@@ -32,7 +32,7 @@ from typing import Any
 
 from deepagents import create_deep_agent
 
-from .llm import get_provider
+from .llm import DEFAULT_MODEL_ID, build_chat_model
 from .middleware import default_middleware
 from .skills_loader import skills_root_str
 from .subagents import (
@@ -462,11 +462,12 @@ _SUBAGENTS: Any = [
 
 _CHECKPOINTER = _build_checkpointer()
 _AGENT_KWARGS: dict[str, Any] = {
-    # Pass the pre-built rate-limited ChatAnthropic so the orchestrator and
-    # sub-agents share one token bucket. Passing the model id as a string
-    # would make deepagents call init_chat_model itself, bypassing the
-    # rate limiter and risking 429s on bursty image-analysis loads.
-    "model": get_provider().build_chat_model(),
+    # Route through the multi-provider factory so the orchestrator honors
+    # the env-overridden CONFITT_DEFAULT_MODEL_ID — including non-Anthropic
+    # prefixes like `ollama:<model>`, `openai:<model>`, `google_genai:...`.
+    # For Anthropic ids the factory still attaches the shared token-bucket
+    # rate limiter (matching the prior hand-rolled ChatAnthropic behavior).
+    "model": build_chat_model(DEFAULT_MODEL_ID),
     "tools": [
         propose_themes,
         execute_skill_script,
