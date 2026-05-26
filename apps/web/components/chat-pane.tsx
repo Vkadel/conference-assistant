@@ -6,6 +6,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import {
+  cancelRun,
   createRun,
   getRun,
   getTrajectory,
@@ -445,6 +446,7 @@ export function ChatPane({
   const [rawEvents, setRawEvents] = useState<RawEvent[]>([]);
   const [pending, setPending] = useState<PendingInterrupt | null>(null);
   const [resettingChat, setResettingChat] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   // Latest write_todos snapshot. The deepagents TodoListMiddleware emits a
   // fresh snapshot every time the agent calls write_todos; we keep only the
   // most recent one as the agent's live plan.
@@ -844,6 +846,23 @@ export function ChatPane({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  async function cancelTurn() {
+    // No confirm dialog — the cancel is itself the course-correction;
+    // making the user click "yes I really want to stop the agent" twice
+    // is just friction. The backend soft-cancel (action=interrupt) lets
+    // any in-flight tool call finish so state stays consistent.
+    setCancelling(true);
+    try {
+      await cancelRun(projectId, runId);
+      stopPolling();
+      setStatus("idle");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCancelling(false);
+    }
+  }
+
   async function resetChat() {
     // Confirm because state-mutating chat work (delete_slide, etc.) might be
     // in flight; users would lose visibility into it. Photos, analyses, and
@@ -903,6 +922,20 @@ export function ChatPane({
           >
             {resettingChat ? "Starting…" : "↻ Reset chat"}
           </button>
+          {isWorking && (
+            <button
+              type="button"
+              onClick={() => void cancelTurn()}
+              disabled={cancelling}
+              title={
+                "Stop the current agent turn (soft cancel — in-flight tools " +
+                "finish cleanly). Use this if the agent went down the wrong path."
+              }
+              className="rounded border border-red-700 bg-red-950/30 px-2 py-1 text-[10px] font-medium text-red-300 hover:border-red-500 hover:bg-red-950/60 hover:text-red-200 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {cancelling ? "Cancelling…" : "■ Cancel"}
+            </button>
+          )}
         </div>
         <label className="flex items-center gap-1 text-[10px] text-zinc-500">
           <input

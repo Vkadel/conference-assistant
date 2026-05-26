@@ -69,6 +69,37 @@ async def create_run(
     return str(run["run_id"])
 
 
+async def cancel_runs_on_thread(thread_id: str) -> int:
+    """Cancel every running/pending langgraph run on `thread_id`.
+
+    Used by the chat UI's Cancel button to interrupt the agent mid-turn —
+    typically because the user wants to course-correct after the agent
+    started down the wrong path. Uses `action="interrupt"` (soft cancel):
+    LangGraph finishes any in-flight node cleanly and then stops, rather
+    than aborting mid-call and risking partially-applied tool effects
+    (e.g. a `delete_slide` that fired before the cancel landed).
+
+    Returns the count of cancelled runs. Idempotent — calling on a
+    thread with no running runs returns 0 without erroring.
+    """
+    from langgraph_sdk import get_client  # noqa: PLC0415
+
+    settings = get_settings()
+    client = get_client(url=settings.langgraph_url)
+    runs = await client.runs.list(thread_id=thread_id)
+    cancelled = 0
+    for r in runs:
+        if r.get("status") in ("running", "pending"):
+            await client.runs.cancel(
+                thread_id=thread_id,
+                run_id=r["run_id"],
+                wait=False,
+                action="interrupt",
+            )
+            cancelled += 1
+    return cancelled
+
+
 async def join_stream(thread_id: str, lg_run_id: str) -> AsyncIterator[Any]:
     """Observe an already-started run; survives observer disconnects.
 
