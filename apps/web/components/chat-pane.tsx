@@ -270,6 +270,11 @@ type ParsedError = {
   message: string;
   kind: string | null;
   transient: boolean;
+  // `category` is a higher-level classification used by the UI to pick
+  // a tailored banner. `quota` covers both "ran out of credit" and
+  // "exceeded per-day limit" — they look the same to the user
+  // (top up / check billing) and aren't worth distinguishing in chrome.
+  category: "quota" | "auth" | "transient" | null;
 };
 
 /** Pull a human-readable message out of an SSE `error` event payload.
@@ -284,7 +289,7 @@ function parseErrorEvent(data: string): ParsedError {
   try {
     parsed = JSON.parse(data);
   } catch {
-    return { message: data, kind: null, transient: false };
+    return { message: data, kind: null, transient: false, category: null };
   }
 
   const visit = (node: unknown): { message?: string; kind?: string } => {
@@ -307,19 +312,41 @@ function parseErrorEvent(data: string): ParsedError {
 
   const { message, kind } = visit(parsed);
   const kindLabel = kind ?? null;
-  const transient =
-    !!kindLabel &&
-    /rate.?limit|timeout|overloaded|temporar|503|429|connection/i.test(kindLabel + " " + message);
+  const haystack = `${kindLabel ?? ""} ${message ?? ""} ${data}`;
+  // Quota: explicit billing-class signals from either provider.
+  // Anthropic returns 400 with "credit balance is too low" / "billing";
+  // OpenAI returns 429 with type "insufficient_quota" or message
+  // mentioning "current quota" / "billing". We treat RateLimitError as
+  // quota when the message body confirms it (langgraph dev sanitizes
+  // most error bodies to "An internal error occurred" — in that case
+  // we can't tell apart "throttled" from "out of money" from a single
+  // event, so we fall back to the transient label and let the user
+  // decide).
+  const category: ParsedError["category"] =
+    /insufficient_quota|credit.?balance|low.?balance|exceeded.your.current.quota|billing.detail|invoice|payment.?required|402/i.test(
+      haystack,
+    )
+      ? "quota"
+      : /authentication|unauthorized|invalid.api.key|api.?key.*(revoked|invalid)|401/i.test(
+            haystack,
+          )
+        ? "auth"
+        : /rate.?limit|timeout|overloaded|temporar|503|429|connection/i.test(haystack)
+          ? "transient"
+          : null;
   return {
     message: message ?? data,
     kind: kindLabel,
-    transient,
+    transient: category === "transient" || category === "quota",
+    category,
   };
 }
 
 function friendlyErrorTitle(parsed: ParsedError): string {
+  if (parsed.category === "quota") return "LLM quota or credit exhausted";
+  if (parsed.category === "auth") return "LLM API key rejected";
   if (!parsed.kind) return "Agent error";
-  if (/rate.?limit/i.test(parsed.kind)) return "Anthropic rate limit hit";
+  if (/rate.?limit/i.test(parsed.kind)) return "LLM rate limit hit";
   if (/timeout/i.test(parsed.kind)) return "Request timed out";
   if (/overloaded/i.test(parsed.kind)) return "Model overloaded";
   return parsed.kind;
@@ -916,25 +943,96 @@ export function ChatPane({
 function ErrorCard({ error, onDismiss }: { error: string; onDismiss: () => void }) {
   const parsed = parseErrorEvent(error);
   const title = friendlyErrorTitle(parsed);
-  const isRateLimit = parsed.kind ? /rate.?limit/i.test(parsed.kind) : false;
+  const isQuota = parsed.category === "quota";
+  const isAuth = parsed.category === "auth";
+  const accent = isQuota || isAuth ? "amber" : "red";
+  // Cheap dynamic-class trick avoided in favor of explicit pairs so
+  // Tailwind's JIT actually picks the utilities up at build time.
+  const cls = {
+    border: accent === "amber" ? "border-amber-700" : "border-red-700",
+    bg: accent === "amber" ? "bg-amber-950/40" : "bg-red-950/40",
+    text: accent === "amber" ? "text-amber-200" : "text-red-200",
+    title: accent === "amber" ? "text-amber-400" : "text-red-400",
+    body: accent === "amber" ? "text-amber-100" : "text-red-100",
+    hint: accent === "amber" ? "text-amber-300/80" : "text-red-300/80",
+    button:
+      accent === "amber"
+        ? "border-amber-700 text-amber-200 hover:bg-amber-900/40"
+        : "border-red-700 text-red-200 hover:bg-red-900/40",
+    detailSummary:
+      accent === "amber"
+        ? "text-amber-400/70 hover:text-amber-300"
+        : "text-red-400/70 hover:text-red-300",
+    pre:
+      accent === "amber"
+        ? "border-amber-900/60 bg-amber-950 text-amber-300"
+        : "border-red-900/60 bg-red-950 text-red-300",
+  };
   return (
-    <div className="rounded border border-red-700 bg-red-950/40 p-3 text-xs text-red-200">
+    <div className={`rounded border ${cls.border} ${cls.bg} p-3 text-xs ${cls.text}`}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[10px] uppercase tracking-wider text-red-400">{title}</div>
-          <p className="mt-1 break-words text-red-100">{parsed.message}</p>
-          {parsed.transient && (
-            <p className="mt-1 text-[11px] text-red-300/80">
-              {isRateLimit
-                ? "Anthropic throttled the request. Wait a few seconds before retrying."
-                : "Looks transient — retrying usually works."}
+          <div className={`text-[10px] uppercase tracking-wider ${cls.title}`}>{title}</div>
+          <p className={`mt-1 break-words ${cls.body}`}>{parsed.message}</p>
+          {isQuota && (
+            <div className={`mt-2 space-y-1 text-[11px] ${cls.hint}`}>
+              <p>
+                The active LLM provider (and any configured fallback) rejected the call as
+                out-of-credit / over-quota. The agent can&apos;t respond until you top up or switch
+                keys. Check billing:
+              </p>
+              <ul className="ml-4 list-disc">
+                <li>
+                  <a
+                    href="https://console.anthropic.com/settings/billing"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline hover:no-underline"
+                  >
+                    Anthropic Console → Billing
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="https://platform.openai.com/settings/organization/billing/overview"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline hover:no-underline"
+                  >
+                    OpenAI Platform → Billing
+                  </a>
+                </li>
+              </ul>
+              <p>
+                After topping up, dismiss this banner and re-send your last message — the
+                conversation state is preserved.
+              </p>
+            </div>
+          )}
+          {isAuth && (
+            <p className={`mt-1 text-[11px] ${cls.hint}`}>
+              The API key is invalid, revoked, or missing. Verify
+              <code className="mx-1 rounded bg-zinc-800/60 px-1 py-0.5 font-mono text-[10px]">
+                ANTHROPIC_API_KEY
+              </code>
+              (and any fallback provider keys) in the agent&apos;s <code>.env</code>, then restart{" "}
+              <code>make dev-agent</code>.
+            </p>
+          )}
+          {parsed.transient && !isQuota && (
+            <p className={`mt-1 text-[11px] ${cls.hint}`}>
+              Looks transient — retrying usually works.
             </p>
           )}
           <details className="mt-2">
-            <summary className="cursor-pointer text-[10px] uppercase tracking-wider text-red-400/70 hover:text-red-300">
+            <summary
+              className={`cursor-pointer text-[10px] uppercase tracking-wider ${cls.detailSummary}`}
+            >
               Raw payload
             </summary>
-            <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-red-900/60 bg-red-950 p-2 font-mono text-[10px] leading-snug text-red-300">
+            <pre
+              className={`mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border ${cls.pre} p-2 font-mono text-[10px] leading-snug`}
+            >
               {error}
             </pre>
           </details>
@@ -942,7 +1040,7 @@ function ErrorCard({ error, onDismiss }: { error: string; onDismiss: () => void 
         <button
           type="button"
           onClick={onDismiss}
-          className="shrink-0 rounded border border-red-700 px-2 py-1 text-[11px] text-red-200 hover:bg-red-900/40"
+          className={`shrink-0 rounded border px-2 py-1 text-[11px] ${cls.button}`}
         >
           Dismiss
         </button>
