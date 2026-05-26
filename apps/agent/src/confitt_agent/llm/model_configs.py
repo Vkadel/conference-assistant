@@ -119,8 +119,18 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
     # see KV-cache OOM.
     "ollama:qwen3:32b": ModelConfig(
         context_window=40_960,
-        summarization_threshold=14_000,
-        num_ctx=20_480,
+        # Trigger at ~60% of num_ctx — deliberately aggressive because
+        # a single tool result (e.g. 222 image analyses, 60k+ tokens)
+        # can overrun the cap in one shot. Earlier summarization is
+        # cheaper than another hallucination from truncation.
+        summarization_threshold=18_000,
+        # 30k is the EMPIRICAL VRAM CEILING on a single 3090 for this
+        # model — probed 2026-05-26, 32k OOMs the runner. Cannot raise
+        # further on this hardware; the durable fix is trimming what
+        # fills the prompt (state hygiene, tool result pagination),
+        # not raising the cap. See the "context overflow on multi-turn
+        # chat" follow-up.
+        num_ctx=30_720,
         num_predict=2048,
     ),
     "ollama:gemma4:31b": ModelConfig(
