@@ -729,9 +729,18 @@ async def _stream_events_to_sse(
                 "event": str(payload.get("event") or payload.get("type") or "message"),
                 "data": json.dumps(payload, default=str),
             }
-        run.status = "failed" if saw_error_event else "succeeded"
+        # Don't clobber a terminal state set by another path (e.g. the
+        # user clicked Cancel and POST /cancel already wrote 'cancelled').
+        # Without this guard, a cleanly-closed stream after cancel would
+        # overwrite 'cancelled' with 'succeeded', and the UI would show
+        # the run as successful even though the user explicitly stopped it.
+        await session.refresh(run)
+        if run.status not in ("cancelled", "failed"):
+            run.status = "failed" if saw_error_event else "succeeded"
     except Exception as exc:  # surface to client + transcript
-        run.status = "failed"
+        await session.refresh(run)
+        if run.status != "cancelled":
+            run.status = "failed"
         await record_transcript_event(session, run.id, seq, {"event": "error", "detail": str(exc)})
         yield {"event": "error", "data": json.dumps({"detail": str(exc)})}
     finally:
@@ -846,9 +855,15 @@ async def _drain_run_to_transcript(
                         },
                     )
                 await session.commit()
-            run.status = "failed" if saw_error_event else "succeeded"
+            # Same terminal-status guard as the SSE drain — see comment
+            # there. Don't overwrite a 'cancelled' set by POST /cancel.
+            await session.refresh(run)
+            if run.status not in ("cancelled", "failed"):
+                run.status = "failed" if saw_error_event else "succeeded"
         except Exception as exc:  # broad: drain must not crash the worker
-            run.status = "failed"
+            await session.refresh(run)
+            if run.status != "cancelled":
+                run.status = "failed"
             await record_transcript_event(
                 session,
                 api_run_id,
@@ -1198,6 +1213,43 @@ async def get_run(
     if run is None or run.project_id != project_id:
         raise HTTPException(status_code=404, detail="run not found")
     return RunResponse.model_validate(run)
+
+
+@router.post("/{project_id}/runs/{run_id}/cancel")
+async def cancel_run(
+    project_id: UUID,
+    run_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict[str, str | int]:
+    """Cancel a running agent turn — user wants to course-correct.
+
+    Soft-cancel via LangGraph SDK: in-flight node finishes cleanly, then
+    the worker stops. Avoids the "tool fired but reply never came" race
+    that a hard-abort would create (e.g. delete_slide already mutated
+    state but the agent's confirmation reply never reached the chat).
+
+    The run's status is set to `cancelled` here. The drain task's
+    finally-block respects that — see the `not in (cancelled, failed)`
+    guard so a cleanly-closed stream doesn't overwrite our terminal
+    state with `succeeded`.
+
+    Idempotent: 409 if the run is already in a terminal state. 404 if
+    the run doesn't exist on the project.
+    """
+    run = await session.get(AgentRun, run_id)
+    if run is None or run.project_id != project_id:
+        raise HTTPException(status_code=404, detail="run not found")
+    if run.status in ("succeeded", "failed", "cancelled"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"run is {run.status!r}; nothing to cancel",
+        )
+
+    cancelled = await agent_client.cancel_runs_on_thread(run.langgraph_thread_id)
+    run.status = "cancelled"
+    run.finished_at = datetime.now(UTC)
+    await session.commit()
+    return {"status": "cancelled", "langgraph_runs_cancelled": cancelled}
 
 
 @router.post("/{project_id}/runs/{run_id}/start", response_model=RunStartResponse)

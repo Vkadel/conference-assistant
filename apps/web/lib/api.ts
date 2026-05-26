@@ -195,6 +195,22 @@ export async function createRun(projectId: string, baseUrl: string = API_BASE): 
   return (await response.json()) as Run;
 }
 
+export async function cancelRun(
+  projectId: string,
+  runId: string,
+  baseUrl: string = API_BASE,
+): Promise<void> {
+  const r = await fetch(`${baseUrl}/api/projects/${projectId}/runs/${runId}/cancel`, {
+    method: "POST",
+  });
+  if (!r.ok) {
+    // 409 = run already terminal (succeeded/failed/cancelled). Treat as a
+    // soft success — the user-visible outcome (no longer running) holds.
+    if (r.status === 409) return;
+    throw new Error(`POST cancel ${r.status}: ${await r.text()}`);
+  }
+}
+
 // SSE-returning calls: see ./sse.ts for the stream consumer.
 
 export function runEventsUrl(projectId: string, runId: string, baseUrl: string = API_BASE): string {
