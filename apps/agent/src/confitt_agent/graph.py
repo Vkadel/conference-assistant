@@ -34,6 +34,7 @@ from deepagents import create_deep_agent
 
 from .llm import build_chat_model
 from .llm.availability import resolve_primary_model_id
+from .llm.harness import register_all as _register_harness_profiles
 from .middleware import default_middleware
 from .skills_loader import skills_root_str
 from .subagents import (
@@ -56,6 +57,12 @@ from .tools import (
     search_image_analyses,
     update_slide,
 )
+
+# Register per-model harness profiles (tool-call format discipline,
+# parallel-call hints, grounded-answer guards) before create_deep_agent
+# resolves the model. Add a new file under llm/harness/ + one entry in
+# its __init__.py to teach the agent about a new model.
+_register_harness_profiles()
 
 _log = logging.getLogger(__name__)
 
