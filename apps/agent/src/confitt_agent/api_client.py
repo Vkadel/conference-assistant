@@ -190,3 +190,48 @@ async def search_image_analyses_via_api(
         response.raise_for_status()
         parsed: list[dict[str, Any]] = response.json()
         return parsed
+
+
+async def list_image_analyses_via_api(
+    project_id: str,
+    limit: int,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """GET /api/projects/{pid}/image_analyses?limit=&offset= — paginated list.
+
+    The full-row payload is large (caption + bullets + raw_text +
+    visual_summary per row). Callers that only need a scannable index
+    should still call this and trim client-side rather than pulling all
+    rows — pagination here is what keeps the request bounded.
+    """
+    url = f"{get_settings().api_base_url}/api/projects/{project_id}/image_analyses"
+    params = {"limit": limit, "offset": offset}
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.get(url, params=params)
+        response.raise_for_status()
+        parsed: list[dict[str, Any]] = response.json()
+        return parsed
+
+
+async def get_image_analysis_via_api(
+    project_id: str,
+    artifact_id: str,
+) -> dict[str, Any] | None:
+    """GET /api/projects/{pid}/image_analyses/by-artifact/{aid} — one row.
+
+    Returns `None` if the artifact has no current analysis (e.g. ETL has
+    not finished or the artifact failed analysis). The agent's
+    `get_image_analysis` tool converts `None` into a user-readable
+    "not analyzed yet" message rather than raising.
+    """
+    url = (
+        f"{get_settings().api_base_url}"
+        f"/api/projects/{project_id}/image_analyses/by-artifact/{artifact_id}"
+    )
+    async with httpx.AsyncClient(timeout=_SLIDE_HTTP_TIMEOUT_S) as client:
+        response = await client.get(url)
+        if response.status_code == 404:  # noqa: PLR2004 — HTTP not-found is the documented signal
+            return None
+        response.raise_for_status()
+        parsed: dict[str, Any] = response.json()
+        return parsed

@@ -113,6 +113,18 @@ TOOL_REGISTRY: dict[str, ToolDescriptor] = {
         sub_agent_whitelist=None,  # orchestrator-only — chat-driven recall
         network=False,  # local API call → local embedding model
     ),
+    "list_artifact_index": ToolDescriptor(
+        name="list_artifact_index",
+        effect=EffectClass.READ,
+        sub_agent_whitelist=None,  # orchestrator-only; sub-agents call DB directly
+        network=False,
+    ),
+    "get_image_analysis": ToolDescriptor(
+        name="get_image_analysis",
+        effect=EffectClass.READ,
+        sub_agent_whitelist=None,
+        network=False,
+    ),
 }
 
 

@@ -288,11 +288,16 @@ async def search_image_analyses(
 async def list_image_analyses(
     project_id: UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[ImageAnalysisResponse]:
     """Return the current (non-superseded) analysis per artifact in this project.
 
     Ordered by `created_at` ascending so the UI carousel can render in
-    upload / extraction order.
+    upload / extraction order. Pagination via `limit` and `offset` query
+    params — `limit` unset returns the full list (backwards-compatible
+    with callers that consume the whole carousel). Pass `limit` to bound
+    the response when an agent or paginated UI consumes the endpoint.
     """
     await _require_project(session, project_id)
     stmt = (
@@ -302,9 +307,44 @@ async def list_image_analyses(
             ImageAnalysis.superseded_by.is_(None),
         )
         .order_by(ImageAnalysis.created_at.asc())
+        .offset(offset)
     )
+    if limit is not None:
+        stmt = stmt.limit(limit)
     rows = (await session.execute(stmt)).scalars().all()
     return [ImageAnalysisResponse.model_validate(r) for r in rows]
+
+
+@router.get(
+    "/{project_id}/image_analyses/by-artifact/{artifact_id}",
+    response_model=ImageAnalysisResponse,
+)
+async def get_image_analysis_by_artifact(
+    project_id: UUID,
+    artifact_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> ImageAnalysisResponse:
+    """Return the current (non-superseded) analysis for one artifact.
+
+    Used by the agent's `get_image_analysis` tool to fetch a full row by
+    artifact id after the user (or a sub-agent) has narrowed down a
+    target via `list_artifact_index` or `search_image_analyses`. Returns
+    404 if the artifact has no analysis yet (e.g. ETL has not run, or
+    the artifact failed analysis).
+    """
+    await _require_project(session, project_id)
+    stmt = select(ImageAnalysis).where(
+        ImageAnalysis.project_id == project_id,
+        ImageAnalysis.artifact_id == artifact_id,
+        ImageAnalysis.superseded_by.is_(None),
+    )
+    row = (await session.execute(stmt)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            detail=f"no analysis for artifact {artifact_id} in project {project_id}",
+        )
+    return ImageAnalysisResponse.model_validate(row)
 
 
 @router.patch(

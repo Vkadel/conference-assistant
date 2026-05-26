@@ -28,6 +28,8 @@ def test_registry_has_expected_keys() -> None:
         "delete_slide",
         "reorder_slides",
         "search_image_analyses",
+        "list_artifact_index",
+        "get_image_analysis",
     }
 
 
