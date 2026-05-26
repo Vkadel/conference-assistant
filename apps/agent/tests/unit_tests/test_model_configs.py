@@ -27,7 +27,7 @@ def test_qwen3_num_ctx_threads_through_to_instance() -> None:
     actual capacity.
     """
     model = build_chat_model("ollama:qwen3:32b")
-    assert model.num_ctx == 20_480  # type: ignore[attr-defined]
+    assert model.num_ctx == 30_720  # type: ignore[attr-defined]
     assert model.num_predict == 2048  # type: ignore[attr-defined]
 
 
