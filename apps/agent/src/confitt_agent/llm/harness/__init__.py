@@ -23,9 +23,10 @@ A typo in a submodule name silently disables the profile under
 auto-discovery; under this scheme an ImportError surfaces at startup.
 """
 
-from . import _ollama_provider, _qwen3_coder_30b
+from . import _gemma4_31b, _ollama_provider, _qwen3_coder_30b
 
 _REGISTRARS = (
+    _gemma4_31b.register,
     _qwen3_coder_30b.register,
     _ollama_provider.register,
 )
