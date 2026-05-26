@@ -1,10 +1,12 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import {
+  createRun,
   getRun,
   getTrajectory,
   listArtifacts,
@@ -432,6 +434,7 @@ export function ChatPane({
   runId: string;
   onAgentTurnComplete?: () => void;
 }) {
+  const router = useRouter();
   const [etl, setEtl] = useState<{ total: number; done: number; complete: boolean }>({
     total: 0,
     done: 0,
@@ -441,6 +444,7 @@ export function ChatPane({
   const [bubbles, setBubbles] = useState<ChatBubble[]>([]);
   const [rawEvents, setRawEvents] = useState<RawEvent[]>([]);
   const [pending, setPending] = useState<PendingInterrupt | null>(null);
+  const [resettingChat, setResettingChat] = useState(false);
   // Latest write_todos snapshot. The deepagents TodoListMiddleware emits a
   // fresh snapshot every time the agent calls write_todos; we keep only the
   // most recent one as the agent's live plan.
@@ -840,6 +844,33 @@ export function ChatPane({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  async function resetChat() {
+    // Confirm because state-mutating chat work (delete_slide, etc.) might be
+    // in flight; users would lose visibility into it. Photos, analyses, and
+    // built slides survive because they're project-scoped — only the
+    // conversation thread is fresh.
+    if (
+      !window.confirm(
+        "Start a fresh chat?\n\n" +
+          "Your photos, analyses, and slides stay — only the conversation history " +
+          "resets so the model isn't carrying any prior context. The current chat " +
+          "remains accessible at its run URL if you ever want to revisit it.",
+      )
+    ) {
+      return;
+    }
+    setResettingChat(true);
+    try {
+      const run = await createRun(projectId);
+      // Skip ETL prompt on the new run — the project's photos are already
+      // analyzed, so the new chat lands directly in the open chat phase.
+      router.push(`/projects/${projectId}/runs/${run.id}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setResettingChat(false);
+    }
+  }
+
   return (
     <section className="flex h-full flex-col gap-3 overflow-hidden">
       <BookmarkBanner projectId={projectId} runId={runId} />
@@ -858,6 +889,19 @@ export function ChatPane({
             className="rounded border border-zinc-700 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-emerald-600 hover:bg-emerald-950/30 hover:text-emerald-300 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-zinc-700 disabled:hover:bg-transparent disabled:hover:text-zinc-300"
           >
             ↓ Download chat
+          </button>
+          <button
+            type="button"
+            onClick={() => void resetChat()}
+            disabled={resettingChat}
+            title={
+              "Start a fresh chat on this project. Photos, analyses, and slides " +
+              "are preserved — only the conversation history resets so the model " +
+              "doesn't carry prior context."
+            }
+            className="rounded border border-zinc-700 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-600 hover:bg-amber-950/30 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {resettingChat ? "Starting…" : "↻ Reset chat"}
           </button>
         </div>
         <label className="flex items-center gap-1 text-[10px] text-zinc-500">
