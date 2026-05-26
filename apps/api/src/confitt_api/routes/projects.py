@@ -687,12 +687,23 @@ async def _stream_events_to_sse(
     persisted to the transcript — they're connection padding, not events.
     """
     seq = await next_seq_for_run(session, run.id)
+    saw_error_event = False
     try:
         async for event in _with_keepalives(event_iter):
             if event is _KEEPALIVE_SENTINEL:
                 yield {"event": "keepalive", "data": "{}"}
                 continue
             payload = _normalize_event(event)
+            if str(payload.get("event") or "") == "error":
+                # LangGraph emits an `error` event when the worker bails
+                # (e.g. ModelFallbackMiddleware exhausted, RateLimitError
+                # bubbled past the fallback chain). The stream closes
+                # cleanly afterward — no exception reaches us — so we
+                # have to remember the event saw an error to set
+                # run.status correctly. Without this flag, today's
+                # double-quota-exhaustion scenario shows run.status
+                # = 'succeeded' even though the agent went silent.
+                saw_error_event = True
             await record_transcript_event(session, run.id, seq, payload)
             seq += 1
 
@@ -718,7 +729,7 @@ async def _stream_events_to_sse(
                 "event": str(payload.get("event") or payload.get("type") or "message"),
                 "data": json.dumps(payload, default=str),
             }
-        run.status = "succeeded"
+        run.status = "failed" if saw_error_event else "succeeded"
     except Exception as exc:  # surface to client + transcript
         run.status = "failed"
         await record_transcript_event(session, run.id, seq, {"event": "error", "detail": str(exc)})
@@ -798,9 +809,16 @@ async def _drain_run_to_transcript(
         if run is None:
             return
         seq = await next_seq_for_run(session, api_run_id)
+        saw_error_event = False
         try:
             async for event in agent_client.join_stream(thread_id, lg_run_id):
                 payload = _normalize_event(event)
+                if str(payload.get("event") or "") == "error":
+                    # Same as the SSE drain — see comment there. LangGraph
+                    # emits an `error` event then closes cleanly when the
+                    # worker bails, so we have to flag the failure here
+                    # explicitly or run.status ends up wrongly "succeeded".
+                    saw_error_event = True
                 await record_transcript_event(session, api_run_id, seq, payload)
                 seq += 1
                 envelope = _detect_interrupt(payload)
@@ -828,7 +846,7 @@ async def _drain_run_to_transcript(
                         },
                     )
                 await session.commit()
-            run.status = "succeeded"
+            run.status = "failed" if saw_error_event else "succeeded"
         except Exception as exc:  # broad: drain must not crash the worker
             run.status = "failed"
             await record_transcript_event(
