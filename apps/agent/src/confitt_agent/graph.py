@@ -467,11 +467,14 @@ system: "make it look like Stripe", "use Airbnb style", "Linear vibes",
    allowed to make network calls; F11 denies further network tools
    afterward.
 
-2. Dispatch `task("theme-discovery-agent", "<{photo_artifact_ids, \
-audio_artifact_ids, external} JSON>")` — pass the artifact id lists
-from state (the sub-agent fetches its own content via tools, keeping
-the orchestrator's context bounded). Returns
-`{themes: [{claim, evidence_refs, confidence}, ...]}`.
+2. Dispatch `task("theme-discovery-agent", "<{project_id, \
+photo_artifact_ids, audio_artifact_ids, external_notes} JSON>")` —
+pass the artifact id lists from state and the external_notes from
+step 1. The sub-agent explores the corpus via its own tools
+(list_artifact_index → search_image_analyses → get_image_analysis)
+within its private context window. Returns
+`{themes: [{claim, evidence_refs, confidence}, ...]}` where each
+`evidence_ref` is a photo artifact_id.
 
 3. Call `propose_themes(themes=[...])` with the discovery sub-agent's
    themes EXACTLY. The run pauses. On resume you receive
@@ -479,14 +482,11 @@ the orchestrator's context bounded). Returns
 
 4. Compute `accepted_themes` (drop rejected, apply edits).
 
-5. Build `evidence_analyses`: for each accepted theme's
-   `evidence_refs` (artifact ids it cited), call
-   `get_image_analysis(project_id, artifact_id)`. Collect the rows into
-   a dict keyed by artifact_id. Then dispatch
-   `task("evidence-checker-agent", "<{accepted_themes, \
-evidence_analyses, external_notes} JSON>")` and await. The sub-agent
-   has no tools — it judges grounded/gaps/contradictions from the
-   evidence you packaged.
+5. Dispatch `task("evidence-checker-agent", "<{project_id, \
+accepted_themes, external_notes} JSON>")` and await. The sub-agent has
+its own `get_image_analysis` tool and fetches the evidence for each
+theme's `evidence_refs` lazily — you do NOT need to pre-package the
+evidence dict.
 
 6. Dispatch `task("insight-synthesizer-agent", "<{audience_profile, \
 themes} JSON>")` and await — pair each insight with its evidence_check.

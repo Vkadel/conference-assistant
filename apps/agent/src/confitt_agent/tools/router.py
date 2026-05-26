@@ -110,19 +110,27 @@ TOOL_REGISTRY: dict[str, ToolDescriptor] = {
     "search_image_analyses": ToolDescriptor(
         name="search_image_analyses",
         effect=EffectClass.READ,
-        sub_agent_whitelist=None,  # orchestrator-only — chat-driven recall
+        # theme-discovery uses semantic search to find clusters; the
+        # orchestrator uses it for chat-driven photo recall.
+        sub_agent_whitelist=frozenset({"theme-discovery-agent"}),
         network=False,  # local API call → local embedding model
     ),
     "list_artifact_index": ToolDescriptor(
         name="list_artifact_index",
         effect=EffectClass.READ,
-        sub_agent_whitelist=None,  # orchestrator-only; sub-agents call DB directly
+        # theme-discovery uses the index to scan the whole corpus before
+        # forming hypotheses; the orchestrator uses it for "what's here?"
+        # chat questions.
+        sub_agent_whitelist=frozenset({"theme-discovery-agent"}),
         network=False,
     ),
     "get_image_analysis": ToolDescriptor(
         name="get_image_analysis",
         effect=EffectClass.READ,
-        sub_agent_whitelist=None,
+        # evidence-checker fetches per-artifact analyses lazily to verify
+        # each theme's claims; theme-discovery uses it sparingly during
+        # exploration; orchestrator uses it for drill-in.
+        sub_agent_whitelist=frozenset({"theme-discovery-agent", "evidence-checker-agent"}),
         network=False,
     ),
 }

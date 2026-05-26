@@ -22,11 +22,19 @@ def test_evidence_checker_has_required_deepagents_keys() -> None:
     assert "system_prompt" in spec
 
 
-def test_evidence_checker_has_no_tools_per_f11() -> None:
-    """AGENTS.md § F11: this sub-agent must have NO tools, ever."""
+def test_evidence_checker_has_read_only_image_tool() -> None:
+    """AGENTS.md § F11 invariant: NO network, NO write tools.
+
+    PR D gave the sub-agent `get_image_analysis` (read-only, local API)
+    so it can fetch the artifacts a theme cites instead of receiving them
+    inline. The constraint that matters — no exfiltration, no mutation —
+    still holds: the only tool is a local read.
+    """
     spec = evidence_checker_subagent_dict()
-    assert spec["tools"] == []
-    assert EVIDENCE_CHECKER_SUBAGENT.tools == ()
+    tool_names = [getattr(t, "name", None) for t in spec["tools"]]
+    assert tool_names == ["get_image_analysis"]
+    assert len(EVIDENCE_CHECKER_SUBAGENT.tools) == 1
+    assert EVIDENCE_CHECKER_SUBAGENT.tools[0].name == "get_image_analysis"
 
 
 def test_evidence_checker_pinned_to_haiku() -> None:

@@ -11,7 +11,10 @@ def test_subagent_dict_has_required_deepagents_keys() -> None:
     assert spec["name"] == "theme-discovery-agent"
     assert "description" in spec
     assert "system_prompt" in spec
-    assert spec["tools"] == []  # pure LLM synthesis, no tools
+    # PR D: the sub-agent explores the corpus through its own tools
+    # instead of receiving the full payload inline in the dispatch.
+    tool_names = sorted(getattr(t, "name", "") for t in spec["tools"])
+    assert tool_names == ["get_image_analysis", "list_artifact_index", "search_image_analyses"]
 
 
 def test_subagent_metadata_is_sync_per_dispatch_policy() -> None:
