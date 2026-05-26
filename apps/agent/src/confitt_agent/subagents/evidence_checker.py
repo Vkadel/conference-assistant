@@ -18,14 +18,15 @@ _PROMPT = """You are the evidence-checker for Confitt.
 
 INPUT: the orchestrator's user message contains a single JSON object:
   {
-    "accepted_themes": [{"index": int, "claim": str}, ...],
-    "evidence": {
-      "ocr": <image-analysis JSON keyed by artifact_id, pre-computed by
-              DeterministicETLMiddleware>,
-      "transcripts": <transcripts-per-audio JSON keyed by artifact_id,
-              pre-computed by DeterministicETLMiddleware>,
-      "external": <external_notes JSON from external-search-agent>
-    }
+    "accepted_themes": [{"index": int, "claim": str,
+                         "evidence_refs": [artifact_id, ...]}, ...],
+    "evidence_analyses": {<artifact_id>: <analysis row>, ...},
+        // Pre-fetched by the orchestrator for the union of all
+        // `evidence_refs` on accepted themes. Each row has caption,
+        // bullets, raw_text, visual_summary, layout. May be empty if
+        // a theme cites only external sources.
+    "external_notes": [{url, title, snippet}, ...],
+        // From external-search-agent.
   }
 
 ACTION: for each accepted theme, judge whether the cited evidence

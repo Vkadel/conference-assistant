@@ -904,15 +904,16 @@ def _build_initial_input(
             {
                 "role": "user",
                 "content": (
-                    "Image analyses and transcripts have already been "
-                    "extracted server-side and are available in "
-                    "state['image_analyses'] and state['transcripts']. "
+                    f"Photos indexed: {len(photo_artifact_ids)}. "
+                    f"Audio transcripts indexed: {len(audio_artifact_ids)}. "
+                    "Content is in the project's data store — call "
+                    "`list_artifact_index` for a scan, "
+                    "`search_image_analyses(query=...)` for topical retrieval, "
+                    "`get_image_analysis(artifact_id=...)` to drill into one row. "
                     "Find external coverage, propose themes, gather "
                     "evidence, synthesize insights, and compose the deck.\n"
                     f"project (JSON): {json.dumps(project_meta)}\n"
-                    f"run_id: {run_id}\n"
-                    f"photo_artifact_ids (JSON): {json.dumps(photo_artifact_ids)}\n"
-                    f"audio_artifact_ids (JSON): {json.dumps(audio_artifact_ids)}"
+                    f"run_id: {run_id}"
                 ),
             }
         ],
@@ -962,11 +963,11 @@ async def stream_run_events(
             }
             # The DeterministicETLMiddleware reads `project_id`,
             # `photo_artifact_ids`, and `audio_artifact_ids` from initial
-            # state at run start, calls the API's ETL endpoints in parallel,
-            # and stashes `image_analyses` + `transcripts` back into state
-            # before the orchestrator's first LLM turn. The user message
-            # references those state keys so the orchestrator knows where
-            # to find the extracted content.
+            # state at run start, calls the API's ETL endpoints in parallel
+            # (which persist analysis/transcript rows to Postgres), and
+            # writes counts back to state. The orchestrator reads content
+            # via `list_artifact_index` / `search_image_analyses` /
+            # `get_image_analysis` rather than state.
             input_payload = {
                 "project_id": str(project_id),
                 "photo_artifact_ids": photo_artifact_ids,
@@ -975,15 +976,16 @@ async def stream_run_events(
                     {
                         "role": "user",
                         "content": (
-                            "Image analyses and transcripts have already been "
-                            "extracted server-side and are available in "
-                            "state['image_analyses'] and state['transcripts']. "
+                            f"Photos indexed: {len(photo_artifact_ids)}. "
+                            f"Audio transcripts indexed: {len(audio_artifact_ids)}. "
+                            "Content is in the project's data store — call "
+                            "`list_artifact_index` for a scan, "
+                            "`search_image_analyses(query=...)` for topical retrieval, "
+                            "`get_image_analysis(artifact_id=...)` to drill into one row. "
                             "Find external coverage, propose themes, gather "
                             "evidence, synthesize insights, and compose the deck.\n"
                             f"project (JSON): {json.dumps(project_meta)}\n"
-                            f"run_id: {run_id}\n"
-                            f"photo_artifact_ids (JSON): {json.dumps(photo_artifact_ids)}\n"
-                            f"audio_artifact_ids (JSON): {json.dumps(audio_artifact_ids)}"
+                            f"run_id: {run_id}"
                         ),
                     }
                 ],

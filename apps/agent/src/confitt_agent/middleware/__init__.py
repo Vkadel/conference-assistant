@@ -38,8 +38,10 @@ def default_middleware() -> list[Any]:
     middleware: list[Any] = []
 
     # ETL runs first — it must finish before the orchestrator's first LLM
-    # call so `image_analyses` and `transcripts` are in state by the time
-    # the orchestrator decides what to dispatch.
+    # call so the analyses + transcripts are persisted to Postgres and
+    # the indexed-count flags land in state by the time the orchestrator
+    # decides what to dispatch. (Content stays in the data store; the
+    # orchestrator reads it via tools.)
     middleware.append(DeterministicETLMiddleware())
 
     # Model-aware summarization. We construct our own instance instead of

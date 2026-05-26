@@ -3,9 +3,14 @@
 Runs once at the start of every agent invocation. Reads the artifact-id
 lists seeded into initial state by the API (`photo_artifact_ids`,
 `audio_artifact_ids`), calls the API's deterministic ETL endpoints in
-controlled parallelism, stashes the results back into state under
-`image_analyses` and `transcripts`, and emits per-artifact progress
-events so the carousel can populate slot-by-slot.
+controlled parallelism (which persist results to Postgres), and emits
+per-artifact progress events so the carousel can populate slot-by-slot.
+
+The middleware writes ONLY counts and completion flags into agent state
+— it does NOT inline the full analysis / transcript rows. Content lives
+in Postgres and is queried by the orchestrator via the
+`list_artifact_index` / `search_image_analyses` / `get_image_analysis`
+tools. This bounds the orchestrator's prompt regardless of project size.
 
 This replaces the old LLM-driven `extraction-agent` + `transcribe-agent`
 sub-agents (and their `analyze_image` / `transcribe_audio` tools). The
@@ -30,20 +35,23 @@ from ..api_client import analyze_artifact_via_api, transcribe_artifact_via_api
 
 
 class _ETLAgentState(AgentState[Any]):
-    """Extended state schema carrying ETL inputs + outputs.
+    """Extended state schema carrying ETL references + completion flags.
 
     Seeded by `apps/api/src/confitt_api/routes/projects.py` at run start
     via the `input` parameter on `client.runs.stream(...)`. The
-    middleware writes `image_analyses` and `transcripts` from the API's
-    deterministic ETL endpoints, and toggles `_etl_complete` so the loop
-    is idempotent if the agent reruns (e.g. on resume).
+    middleware persists analysis / transcript rows to Postgres (via the
+    API's idempotent endpoints) and writes ONLY counts back to state:
+    `photos_indexed_count` and `audio_indexed_count`. Content is read by
+    the orchestrator through `list_artifact_index`, `search_image_analyses`,
+    and `get_image_analysis`. `_etl_complete` makes the middleware
+    idempotent on resume.
     """
 
     project_id: NotRequired[str]
     photo_artifact_ids: NotRequired[list[str]]
     audio_artifact_ids: NotRequired[list[str]]
-    image_analyses: NotRequired[dict[str, dict[str, Any]]]
-    transcripts: NotRequired[dict[str, dict[str, Any]]]
+    photos_indexed_count: NotRequired[int]
+    audio_indexed_count: NotRequired[int]
     _etl_complete: NotRequired[Annotated[bool, PrivateStateAttr]]
 
 
@@ -139,25 +147,27 @@ class DeterministicETLMiddleware(AgentMiddleware[_ETLAgentState, Any, Any]):
             asyncio.gather(*[_one_audio(a) for a in audio_ids]),
         )
 
-        image_map: dict[str, dict[str, Any]] = {
-            art_id: row for art_id, row in image_results if row is not None
-        }
-        transcript_map: dict[str, dict[str, Any]] = {
-            art_id: row for art_id, row in audio_results if row is not None
-        }
+        # We deliberately discard the per-artifact rows here — they're
+        # already persisted in Postgres by the analyze/transcribe
+        # endpoints. Keeping them in agent state was the source of the
+        # orchestrator-prompt bloat that this middleware refactor
+        # addresses. State carries counts only; the orchestrator queries
+        # content through tools.
+        images_ok = sum(1 for _, row in image_results if row is not None)
+        audio_ok = sum(1 for _, row in audio_results if row is not None)
 
         write(
             {
                 "kind": "etl_complete",
-                "images_ok": len(image_map),
-                "images_failed": len(photo_ids) - len(image_map),
-                "audio_ok": len(transcript_map),
-                "audio_failed": len(audio_ids) - len(transcript_map),
+                "images_ok": images_ok,
+                "images_failed": len(photo_ids) - images_ok,
+                "audio_ok": audio_ok,
+                "audio_failed": len(audio_ids) - audio_ok,
             }
         )
 
         return {
-            "image_analyses": image_map,
-            "transcripts": transcript_map,
+            "photos_indexed_count": images_ok,
+            "audio_indexed_count": audio_ok,
             "_etl_complete": True,
         }

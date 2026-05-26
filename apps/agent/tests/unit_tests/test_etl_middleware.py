@@ -41,7 +41,15 @@ def patched_endpoints(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
     return recorder
 
 
-async def test_happy_path_populates_both_maps(patched_endpoints: dict[str, list[str]]) -> None:
+async def test_happy_path_writes_counts_not_content(
+    patched_endpoints: dict[str, list[str]],
+) -> None:
+    """ETL must persist counts to state, not the raw analysis/transcript rows.
+
+    Regression guard against the orchestrator-prompt-bloat bug: with raw
+    rows in state the agent prompt scales with project size. Counts are
+    O(1).
+    """
     mw = DeterministicETLMiddleware()
     state: dict[str, Any] = {
         "project_id": "proj-1",
@@ -53,8 +61,12 @@ async def test_happy_path_populates_both_maps(patched_endpoints: dict[str, list[
 
     assert update is not None
     assert update["_etl_complete"] is True
-    assert set(update["image_analyses"].keys()) == {"p1", "p2"}
-    assert set(update["transcripts"].keys()) == {"a1"}
+    assert update["photos_indexed_count"] == 2
+    assert update["audio_indexed_count"] == 1
+    # Crucial invariant: raw rows do NOT leak into state.
+    assert "image_analyses" not in update
+    assert "transcripts" not in update
+    # Endpoints were still called (rows persist server-side via the API).
     assert set(patched_endpoints["image"]) == {"p1", "p2"}
     assert patched_endpoints["audio"] == ["a1"]
 
@@ -103,7 +115,7 @@ async def test_per_artifact_failure_is_skipped(monkeypatch: pytest.MonkeyPatch) 
 
     assert update is not None
     assert sorted(call_log) == ["p1", "p2", "p3"]  # all three attempted
-    assert set(update["image_analyses"].keys()) == {"p1", "p3"}  # p2 dropped
+    assert update["photos_indexed_count"] == 2  # p2 dropped, p1 + p3 ok
     assert update["_etl_complete"] is True
 
 
