@@ -73,10 +73,13 @@ def build_chat_model(model_id: str) -> "BaseChatModel":
     """
     from langchain.chat_models import init_chat_model  # noqa: PLC0415
 
+    from .model_configs import init_chat_model_kwargs  # noqa: PLC0415
+
     limiter = _limiter_for(model_id)
+    extra = init_chat_model_kwargs(model_id)
     if limiter is None:
-        return init_chat_model(model_id, timeout=60)
-    return init_chat_model(model_id, timeout=60, rate_limiter=limiter)
+        return init_chat_model(model_id, timeout=60, **extra)
+    return init_chat_model(model_id, timeout=60, rate_limiter=limiter, **extra)
 
 
 def anthropic_limiter() -> InMemoryRateLimiter:
