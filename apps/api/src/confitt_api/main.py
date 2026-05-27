@@ -48,7 +48,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     Both unwind cleanly via the `async with` context when the app exits.
     """
     settings = get_settings()
-    conn_string = settings.database_url
+    # Pydantic's PostgresDsn isn't a str — coerce explicitly so .replace works.
+    conn_string = str(settings.database_url)
     # langgraph_sdk uses asyncpg URL form; psycopg-pool needs libpq.
     if conn_string.startswith("postgresql+asyncpg://"):
         conn_string = conn_string.replace("postgresql+asyncpg://", "postgresql://", 1)
