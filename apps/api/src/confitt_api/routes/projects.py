@@ -859,19 +859,28 @@ async def _record_user_message(
 async def _drain_run_to_transcript(
     api_run_id: UUID,
     thread_id: str,
-    lg_run_id: str,
+    *,
+    input_payload: dict[str, Any] | None = None,
+    command: dict[str, Any] | None = None,
 ) -> None:
-    """Consume a langgraph run's event stream and write transcript rows.
+    """Run the agent and persist every stream event to `agent_run_transcripts`.
+
+    Embedded variant: instead of joining an already-running langgraph dev
+    run by id, we call `agent_client.stream_run(...)` (fresh turn) or
+    `agent_client.resume_run(...)` (interrupt resume) inline. The
+    iteration IS the run.
 
     Spawned as `asyncio.create_task` by the REST start/resume/messages
-    endpoints. Uses its own DB session because the caller's HTTP request
-    has long since returned. Commits after each event so a parallel
-    `/trajectory?since=N` poller sees fresh data within milliseconds.
+    endpoints; the task is registered via `agent_client.register_drain_task`
+    so the Cancel button can interrupt it.
 
-    On crash: the run is marked `failed` and a synthetic error event lands
-    in the transcript so the UI can surface it through the same code path
-    as live error events.
+    On crash: the run is marked `failed` and a synthetic error event
+    lands in the transcript so the UI surfaces it through the same code
+    path as live error events.
     """
+    if (input_payload is None) == (command is None):
+        msg = "_drain_run_to_transcript: pass exactly one of input_payload OR command"
+        raise ValueError(msg)
     async with SessionLocal() as session:
         run = await session.get(AgentRun, api_run_id)
         if run is None:
@@ -879,7 +888,13 @@ async def _drain_run_to_transcript(
         seq = await next_seq_for_run(session, api_run_id)
         saw_error_event = False
         try:
-            async for event in agent_client.join_stream(thread_id, lg_run_id):
+            if input_payload is not None:
+                stream = agent_client.stream_run(thread_id, input_payload)
+            else:
+                # command["resume"] is what propose_themes returns on user accept
+                resume_payload = command["resume"]
+                stream = agent_client.resume_run(thread_id, resume_payload)
+            async for event in stream:
                 payload = _normalize_event(event)
                 if str(payload.get("event") or "") == "error":
                     # Same as the SSE drain — see comment there. LangGraph
@@ -1250,13 +1265,28 @@ class RunStartResponse(BaseModel):
     langgraph_run_id: str
 
 
-async def _kick_off_drain(api_run_id: UUID, thread_id: str, lg_run_id: str) -> None:
-    """Spawn the background drain task. Separate function so unit tests can patch."""
+async def _kick_off_drain(
+    api_run_id: UUID,
+    thread_id: str,
+    *,
+    input_payload: dict[str, Any] | None = None,
+    command: dict[str, Any] | None = None,
+) -> None:
+    """Spawn the background drain task + register for thread-level cancel.
+
+    Pass `input_payload` for a fresh turn, `command` for an interrupt
+    resume. Exactly one must be set. Registers the task with
+    `agent_client._thread_drain_tasks` so the Cancel button (which
+    calls `cancel_runs_on_thread(thread_id)`) can find and cancel it.
+    """
     import asyncio  # noqa: PLC0415  # local-only
 
-    asyncio.create_task(  # noqa: RUF006  # fire-and-forget intentional
-        _drain_run_to_transcript(api_run_id, thread_id, lg_run_id)
+    task = asyncio.create_task(  # fire-and-forget intentional
+        _drain_run_to_transcript(
+            api_run_id, thread_id, input_payload=input_payload, command=command
+        )
     )
+    agent_client.register_drain_task(thread_id, task)
 
 
 @router.get("/{project_id}/runs/{run_id}", response_model=RunResponse)
@@ -1348,7 +1378,7 @@ async def start_run_rest(
 
     input_payload = _build_initial_input(project_id, run_id, project, artifact_rows)
     lg_run_id = await agent_client.create_run(run.langgraph_thread_id, input_payload=input_payload)
-    await _kick_off_drain(run.id, run.langgraph_thread_id, lg_run_id)
+    await _kick_off_drain(run.id, run.langgraph_thread_id, input_payload=input_payload)
     return RunStartResponse(ok=True, run_id=run.id, langgraph_run_id=lg_run_id)
 
 
@@ -1376,7 +1406,7 @@ async def resume_run_rest(
     lg_run_id = await agent_client.create_run(
         run.langgraph_thread_id, command={"resume": translated}
     )
-    await _kick_off_drain(run.id, run.langgraph_thread_id, lg_run_id)
+    await _kick_off_drain(run.id, run.langgraph_thread_id, command={"resume": translated})
     return RunStartResponse(ok=True, run_id=run.id, langgraph_run_id=lg_run_id)
 
 
@@ -1401,5 +1431,5 @@ async def send_chat_message_rest(
 
     chat_input: dict[str, Any] = {"messages": [{"role": "user", "content": payload.content}]}
     lg_run_id = await agent_client.create_run(run.langgraph_thread_id, input_payload=chat_input)
-    await _kick_off_drain(run.id, run.langgraph_thread_id, lg_run_id)
+    await _kick_off_drain(run.id, run.langgraph_thread_id, input_payload=chat_input)
     return RunStartResponse(ok=True, run_id=run.id, langgraph_run_id=lg_run_id)

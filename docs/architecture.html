@@ -81,8 +81,8 @@
     orchestrator prompt bounded, and which parts are deliberately stubbed for the prototype.
   </p>
   <div class="meta">
-    <span>Last updated 2026-05-26</span>
-    <span>Post-PRs #68 / #69 / #70</span>
+    <span>Last updated 2026-05-27</span>
+    <span>Post embedded-agent migration</span>
     <span>Validation phase (single user, single laptop)</span>
   </div>
 </header>
@@ -144,12 +144,12 @@
   <text class="sub" x="470" y="102">Faster-whisper · Anthropic vision</text>
   <text class="port" x="370" y="135">:8000</text>
 
-  <!-- langgraph dev -->
+  <!-- FastAPI hosts the agent (post embedded-agent migration) -->
   <rect class="layer layer-agent" x="700" y="40"  width="200" height="80" rx="8"/>
-  <text class="label" x="800" y="68">langgraph dev</text>
-  <text class="sub" x="800" y="86">deepagents v0.6+</text>
-  <text class="sub" x="800" y="102">SkillsMiddleware · HITL</text>
-  <text class="port" x="700" y="135">:2024</text>
+  <text class="label" x="800" y="64">deepagents (embedded)</text>
+  <text class="sub" x="800" y="82">in FastAPI lifespan</text>
+  <text class="sub" x="800" y="98">AsyncPostgresSaver + AES</text>
+  <text class="port" x="700" y="135">in-process</text>
 
   <!-- Postgres -->
   <rect class="layer layer-data" x="190" y="200" width="240" height="80" rx="8"/>
@@ -169,13 +169,13 @@
   <line class="arrow"      x1="240" y1="80"  x2="365" y2="80"/>
   <text class="sub" x="305" y="74">HTTP/SSE</text>
   <line class="arrow"      x1="570" y1="80"  x2="695" y2="80"/>
-  <text class="sub" x="635" y="74">runs.stream</text>
+  <text class="sub" x="635" y="74">in-process</text>
   <line class="arrow-bi"   x1="470" y1="120" x2="310" y2="195"/>
   <text class="sub" x="365" y="160">SQL</text>
-  <line class="arrow-bi"   x1="800" y1="120" x2="800" y2="195"/>
-  <text class="sub" x="845" y="160">checkpointer</text>
-  <line class="arrow"      x1="800" y1="200" x2="780" y2="200"/>
-  <text class="sub" x="745" y="190">/api/chat</text>
+  <line class="arrow-bi"   x1="800" y1="120" x2="320" y2="200"/>
+  <text class="sub" x="600" y="158">checkpoints + AES</text>
+  <line class="arrow"      x1="800" y1="120" x2="780" y2="200"/>
+  <text class="sub" x="745" y="170">/api/chat</text>
 
   <!-- External (optional) row -->
   <rect class="layer layer-llm" x="40"  y="320" width="240" height="50" rx="8"/>
@@ -198,7 +198,8 @@
   <tbody>
     <tr><td>Frontend</td><td>Next.js 16 (App Router), Tailwind, shadcn/ui</td><td><code>pnpm --filter web dev</code> · :3000</td><td><span class="filepath">apps/web/</span></td></tr>
     <tr><td>API</td><td>FastAPI, SQLAlchemy 2 async, Alembic, Pydantic v2</td><td><code>uv run uvicorn confitt_api.main:app --reload</code> · :8000</td><td><span class="filepath">apps/api/</span></td></tr>
-    <tr><td>Agent</td><td>LangChain <code>deepagents</code> on <code>langgraph dev</code></td><td><code>uv run langgraph dev --no-reload</code> · :2024</td><td><span class="filepath">apps/agent/</span></td></tr>
+    <tr><td>Agent</td><td>LangChain <code>deepagents</code> embedded in FastAPI lifespan (with AsyncPostgresSaver checkpointer)</td><td>in-process with API on :8000</td><td><span class="filepath">apps/agent/</span> (graph) + <span class="filepath">apps/api/.../main.py:lifespan</span> (host)</td></tr>
+    <tr><td>Agent (optional Studio)</td><td>same <code>deepagents</code> graph via <code>langgraph dev</code> — in-memory checkpointer, used for graph debugging / Studio UI</td><td><code>make dev-langgraph</code> · :2024</td><td>same source; alt runtime</td></tr>
     <tr><td>Storage</td><td>Postgres 16 + pgvector</td><td>docker-compose, port 5432</td><td><span class="filepath">docker-compose.yml</span></td></tr>
     <tr><td>LLM (primary)</td><td>Ollama on LAN — qwen3:32b currently</td><td><code>http://10.168.168.107:11434</code></td><td>configured in <span class="filepath">apps/agent/.env</span></td></tr>
   </tbody>
@@ -208,6 +209,18 @@
 <strong>Why this shape:</strong> the prototype runs entirely on the author's laptop + a LAN GPU box. No AWS, no Modal sandbox, no LangGraph Cloud. The production plan
 (<span class="filepath">docs/plan.md</span>) lays out what each piece becomes when this exits validation phase — S3 VFS, Modal sandboxing, AWS landing zone — but the
 shape of the code is identical, only the backend implementations change.
+</div>
+
+<div class="callout">
+<strong>Embedded-agent migration (2026-05-27):</strong> the chat flow runs the agent
+inside the FastAPI process via a lifespan-built <code>AsyncPostgresSaver</code>
+(optionally AES-encrypted via <code>LANGGRAPH_AES_KEY</code>). This was driven by
+<a href="https://github.com/langchain-ai/langgraph/issues/5790">langgraph#5790</a> — <code>langgraph dev</code>
+refuses custom checkpointers, so threads vanish on every restart. The embedded
+runtime gives us: persistent threads across restarts, optional encryption at rest,
+TTL-based cleanup, and one less running process. <code>langgraph dev</code> stays
+available as an optional Studio / graph-debugging UI on :2024 with its built-in
+in-memory checkpointer, but the user-facing chat goes through the embedded path.
 </div>
 
 <h2 id="repo">2. Repository layout</h2>
@@ -874,7 +887,7 @@ hardware-appropriate allocation. (Verified: 32,768 OOMs the 3090; 30,720 is the 
     <tr><td><code>agent_run_transcripts</code></td><td>Every SSE event from langgraph dev, including model inputs/outputs. Audit + replay path.</td><td>FastAPI proxy in <code>routes/projects.py</code></td></tr>
     <tr><td><code>image_analyses</code></td><td>One row per (artifact, attempt). Caption, bullets, raw OCR text, visual summary, pgvector embedding. <code>superseded_by</code> tracks edit history.</td><td>FastAPI <code>/analyze</code></td></tr>
     <tr><td><code>deck_slides</code></td><td>The agent's output. Title, position, VFS path to rendered HTML, optional notes.</td><td>FastAPI <code>/slides</code></td></tr>
-    <tr><td>LangGraph checkpoints</td><td><code>AsyncPostgresSaver</code> tables — written by langgraph itself. Restored on resume so threads survive process restarts.</td><td>langgraph dev</td></tr>
+    <tr><td>LangGraph checkpoints</td><td><code>checkpoints</code> / <code>checkpoint_blobs</code> / <code>checkpoint_writes</code> / <code>checkpoint_migrations</code> — written by our embedded <code>AsyncPostgresSaver</code> wrapped in <code>EncryptedSerializer.from_pycryptodome_aes()</code> when <code>LANGGRAPH_AES_KEY</code> is set. Threads survive any restart.</td><td>FastAPI lifespan</td></tr>
   </tbody>
 </table>
 
