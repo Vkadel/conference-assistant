@@ -124,39 +124,59 @@ def _build_checkpointer() -> Any | None:  # noqa: ANN401  # AsyncPostgresSaver t
     class _LazySetupSaver(AsyncPostgresSaver):  # type: ignore[misc,valid-type]
         """AsyncPostgresSaver that opens its pool + runs setup() once on demand.
 
-        langgraph dev compiles the graph at module import, which is too
-        early to run async DB work. This subclass intercepts every async
-        method and ensures (1) the underlying pool is open and (2) the
-        `checkpoint_*` tables exist before delegating. Setup is idempotent
-        (CREATE TABLE IF NOT EXISTS) and only runs once per process.
+        langgraph dev compiles the graph at module import inside an
+        executor thread that has no running event loop. The base
+        `AsyncPostgresSaver.__init__` calls `asyncio.get_running_loop()`
+        and raises `RuntimeError: no running event loop` in that
+        context. We catch that, replicate the parent init manually with
+        `self.loop = None`, and bind the loop on the first async call
+        (where a running loop is guaranteed).
 
-        Lock lifecycle: `asyncio.Lock` instances bind to an event loop on
-        first use, not at creation. Declaring the lock at class-load time
-        (as we did originally) was fine when the lock was used in the
-        same loop that loaded the module — but langgraph dev creates
-        fresh event loops across hot reloads, and the lock bound to a
-        dead loop becomes un-acquirable forever. Hangs the worker silently
-        before any model call. Construct the lock lazily on first
-        `_ensure_ready` so it always binds to the live loop.
+        Setup itself (pool open + `CREATE TABLE IF NOT EXISTS …`) is
+        also deferred to first use because both require an event loop.
+        Idempotent — runs once per process.
         """
 
         _setup_lock: asyncio.Lock | None = None
         _setup_done: bool = False
+
+        def __init__(
+            self,
+            conn: Any,  # noqa: ANN401  # _ainternal.Conn is private
+            pipe: Any = None,  # noqa: ANN401
+            serde: Any = None,  # noqa: ANN401
+        ) -> None:
+            try:
+                super().__init__(conn=conn, pipe=pipe, serde=serde)
+            except RuntimeError as exc:
+                if "no running event loop" not in str(exc):
+                    raise
+                # No event loop at construction time. Replicate the
+                # parent __init__ manually, deferring loop binding to
+                # the first async call.
+                from langgraph.checkpoint.base import BaseCheckpointSaver  # noqa: PLC0415
+                from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer  # noqa: PLC0415
+                from psycopg import Capabilities  # noqa: PLC0415
+
+                BaseCheckpointSaver.__init__(self, serde=serde or JsonPlusSerializer())
+                self.conn = conn
+                self.pipe = pipe
+                self.lock = asyncio.Lock()  # OK without a running loop in 3.10+
+                self.loop = None  # type: ignore[assignment]
+                self.supports_pipeline = Capabilities().has_pipeline()
 
         async def _ensure_ready(self) -> None:
             if self._setup_done:
                 return
             cls = type(self)
             if cls._setup_lock is None:
-                # First caller per process — create the lock on the live
-                # loop. Race here is OK: the inner _setup_done check
-                # below covers double-init if two coroutines both
-                # construct different locks (rare; only happens before
-                # first acquire returns).
                 cls._setup_lock = asyncio.Lock()
             async with cls._setup_lock:
                 if cls._setup_done:
                     return
+                # Bind self.loop now that a loop is actually running.
+                if self.loop is None:
+                    self.loop = asyncio.get_running_loop()
                 inner_pool = self.conn
                 if hasattr(inner_pool, "closed") and inner_pool.closed:
                     await inner_pool.open()
@@ -555,42 +575,68 @@ _SUBAGENTS: Any = [
 # SubAgent TypedDicts per deepagents README — accepted at runtime; mypy
 # complains because the public type annotation excludes dict literals.
 
-_CHECKPOINTER = _build_checkpointer()
-_AGENT_KWARGS: dict[str, Any] = {
-    # Primary model is resolved at startup via availability detection —
-    # honors explicit CONFITT_DEFAULT_MODEL_ID (and validates the provider
-    # is reachable, raising loudly if not), otherwise auto-picks from the
-    # first reachable provider in CONFITT_PROVIDER_ORDER. Net effect:
-    # commenting out an API key (or pointing OLLAMA_HOST at an unreachable
-    # box) removes that provider from both primary AND fallback selection.
-    "model": build_chat_model(resolve_primary_model_id()),
-    "tools": [
-        propose_themes,
-        execute_skill_script,
-        list_slides,
-        get_slide,
-        add_slide,
-        update_slide,
-        delete_slide,
-        reorder_slides,
-        list_design_styles,
-        get_design_style,
-        list_artifact_index,
-        get_image_analysis,
-        search_image_analyses,
-    ],
-    "subagents": _SUBAGENTS,
-    "middleware": default_middleware(),
-    "interrupt_on": {"propose_themes": True},
-    "skills": [skills_root_str()],
-    "system_prompt": SYSTEM_PROMPT,
-}
-# Only pass `checkpointer` when it's set — langgraph dev provides its own
-# default (in-memory) if we omit the kwarg. We override to AsyncPostgresSaver
-# when DATABASE_URL is configured so thread state survives langgraph dev
-# restarts. Per AGENTS.md, this is the production-ready persistence layer.
-if _CHECKPOINTER is not None:
-    _AGENT_KWARGS["checkpointer"] = _CHECKPOINTER
 
-agent = create_deep_agent(**_AGENT_KWARGS)
-"""The compiled LangGraph graph exposed to `langgraph dev` (see `langgraph.json`)."""
+def build_agent(checkpointer: Any | None = None) -> Any:  # noqa: ANN401
+    """Build a fresh agent graph, optionally with a custom checkpointer.
+
+    The graph definition is identical regardless of who calls this. Two
+    callers use it:
+
+    1. langgraph dev — imports `agent` (the module-level symbol below)
+       which calls this with no checkpointer. langgraph dev refuses
+       custom checkpointers anyway (langgraph#5790), so it uses its own
+       in-memory one. Studio UI and graph debugging go through this.
+
+    2. FastAPI lifespan — calls `build_agent(checkpointer=...)` with an
+       AsyncPostgresSaver opened in the lifespan context. This is the
+       production code path that serves the chat. Threads persist
+       across restarts in Postgres; encryption at rest works when the
+       saver wraps an `EncryptedSerializer`.
+
+    Both callers get the same tools, sub-agents, middleware, and system
+    prompt. The only difference is the persistence layer.
+    """
+    kwargs: dict[str, Any] = {
+        # Primary model is resolved at call-time via availability detection —
+        # honors explicit CONFITT_DEFAULT_MODEL_ID (and validates the provider
+        # is reachable, raising loudly if not), otherwise auto-picks from the
+        # first reachable provider in CONFITT_PROVIDER_ORDER. Net effect:
+        # commenting out an API key (or pointing OLLAMA_HOST at an unreachable
+        # box) removes that provider from both primary AND fallback selection.
+        "model": build_chat_model(resolve_primary_model_id()),
+        "tools": [
+            propose_themes,
+            execute_skill_script,
+            list_slides,
+            get_slide,
+            add_slide,
+            update_slide,
+            delete_slide,
+            reorder_slides,
+            list_design_styles,
+            get_design_style,
+            list_artifact_index,
+            get_image_analysis,
+            search_image_analyses,
+        ],
+        "subagents": _SUBAGENTS,
+        "middleware": default_middleware(),
+        "interrupt_on": {"propose_themes": True},
+        "skills": [skills_root_str()],
+        "system_prompt": SYSTEM_PROMPT,
+    }
+    if checkpointer is not None:
+        kwargs["checkpointer"] = checkpointer
+    return create_deep_agent(**kwargs)
+
+
+agent = build_agent()
+"""The compiled LangGraph graph exposed to `langgraph dev` (see `langgraph.json`).
+
+Built with NO checkpointer because langgraph dev rejects custom ones
+(langgraph#5790). The FastAPI service builds its OWN agent instance
+via `build_agent(checkpointer=AsyncPostgresSaver(...))` in its
+lifespan — that's the path that serves real chat traffic. langgraph
+dev stays available as the Studio / graph-debugging UI on :2024 with
+its built-in in-memory checkpointer.
+"""
