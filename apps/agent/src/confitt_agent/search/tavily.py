@@ -1,5 +1,6 @@
 """`TavilyProvider` — lateral (keyword/topical) web search."""
 
+import asyncio
 from typing import Any
 
 from ..config import get_settings
@@ -29,8 +30,18 @@ class TavilyProvider(SearchProvider):
         from tavily import TavilyClient  # type: ignore[import-untyped]  # noqa: PLC0415
 
         client = TavilyClient(api_key=settings.tavily_api_key)
+
+        # Tavily's Python SDK uses sync `requests` internally. Calling it
+        # directly inside this ASGI coroutine trips uvicorn's blocking-
+        # call detector ("Blocking call to socket.socket.connect"), which
+        # surfaces as a SearchProviderError that the orchestrator reads
+        # as "search is down". Run the sync call in the default thread
+        # pool so it doesn't block the event loop.
+        def _call() -> Any:  # noqa: ANN401 — Tavily SDK return type isn't typed
+            return client.search(query=query, max_results=limit, search_depth="basic")
+
         try:
-            raw = client.search(query=query, max_results=limit, search_depth="basic")
+            raw = await asyncio.to_thread(_call)
         except Exception as exc:
             msg = f"tavily search failed: {exc}"
             raise SearchProviderError(msg) from exc

@@ -1,6 +1,6 @@
 """GET /api/design-styles — design-style catalog routes.
 
-The agent's `apply_design_style` host tool calls into these endpoints
+The agent's `get_design_style` host tool calls into these endpoints
 to load brand spec sheets at chat time. The UI can also hit them
 directly for a picker (future). All filesystem-backed; no runtime
 network calls.
@@ -46,7 +46,7 @@ async def list_design_styles_route() -> list[DesignStyleSummary]:
 async def get_design_style_route(name: str) -> Response:
     """Return the raw `DESIGN.md` for one style.
 
-    The agent's `apply_design_style` tool reads this verbatim and uses
+    The agent's `get_design_style` tool reads this verbatim and uses
     the YAML-frontmatter color / typography tokens when generating
     slide HTML. Returns 404 (rather than empty) when the name doesn't
     match a catalog entry — the agent's tool surfaces that as a hint

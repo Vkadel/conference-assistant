@@ -1,0 +1,737 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Confitt — Harness improvement plan</title>
+<style>
+  :root {
+    --bg: #fafafa;
+    --fg: #18181b;
+    --muted: #71717a;
+    --border: #e4e4e7;
+    --card: #ffffff;
+    --accent: #1d4ed8;
+    --warn: #b91c1c;
+    --good: #15803d;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); line-height: 1.55; }
+  body { max-width: 980px; margin: 0 auto; padding: 48px 32px 96px; }
+  header { border-bottom: 2px solid var(--fg); padding-bottom: 24px; margin-bottom: 32px; }
+  header .eyebrow { font-family: var(--mono); font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  header h1 { font-size: 32px; margin: 8px 0 4px; letter-spacing: -0.02em; }
+  header .subhead { font-size: 17px; color: var(--muted); margin: 0; }
+  header .meta { margin-top: 16px; font-family: var(--mono); font-size: 12px; color: var(--muted); display: flex; gap: 24px; }
+  h2 { font-size: 24px; margin: 56px 0 12px; letter-spacing: -0.01em; border-top: 1px solid var(--border); padding-top: 32px; }
+  h3 { font-size: 17px; margin: 28px 0 8px; }
+  h4 { font-size: 14px; margin: 20px 0 8px; font-family: var(--mono); text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  p { margin: 8px 0 16px; }
+  code { font-family: var(--mono); background: #f4f4f5; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+  pre { background: #18181b; color: #fafafa; padding: 16px; border-radius: 6px; overflow-x: auto; font-size: 13px; }
+  pre code { background: transparent; color: inherit; padding: 0; }
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  th { font-weight: 600; background: #f4f4f5; }
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 16px 0; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 20px; }
+  .card .id { font-family: var(--mono); font-size: 11px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.08em; }
+  .card h3 { margin-top: 4px; }
+  .card .meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin: 12px 0; display: flex; gap: 16px; flex-wrap: wrap; }
+  .card .meta span { display: inline-flex; align-items: center; gap: 4px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; }
+  .dot.green { background: var(--good); }
+  .dot.amber { background: #f59e0b; }
+  .dot.red { background: var(--warn); }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-family: var(--mono); }
+  .pill.before { background: #fee2e2; color: var(--warn); }
+  .pill.after { background: #dcfce7; color: var(--good); }
+  .pill.note { background: #e0e7ff; color: var(--accent); }
+  .callout { background: #fef3c7; border-left: 3px solid #f59e0b; padding: 12px 16px; margin: 16px 0; border-radius: 0 6px 6px 0; }
+  .callout.good { background: #dcfce7; border-color: var(--good); }
+  .callout.bad { background: #fee2e2; border-color: var(--warn); }
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 16px 0; }
+  .split > div { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 16px; }
+  .split h4 { margin-top: 0; }
+  figure { margin: 16px 0; }
+  figcaption { font-size: 12px; color: var(--muted); margin-top: 8px; text-align: center; font-family: var(--mono); }
+  .svg-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  svg { display: block; max-width: 100%; height: auto; }
+  .legend { display: flex; gap: 16px; font-size: 12px; font-family: var(--mono); color: var(--muted); margin-top: 8px; flex-wrap: wrap; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend .swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="eyebrow">Design doc · Confitt prototype</div>
+  <h1>Harness improvement plan</h1>
+  <p class="subhead">How agent state currently leaks into the model prompt, why it broke today, and the four-PR plan to fix it.</p>
+  <div class="meta">
+    <span>Draft · 2026-05-26</span>
+    <span>Author: agent + virginia</span>
+    <span>Status: pre-implementation</span>
+  </div>
+</header>
+
+<h2>1. The 30-second version</h2>
+<p>
+  The orchestrator's prompt grows linearly with project size because the <code>DeterministicETLMiddleware</code> writes the
+  full content of every photo analysis and audio transcript into agent state. At 222 photos this is roughly 60 K tokens before
+  any user message, tool call, or chat history is added. Three failure modes followed today:
+</p>
+<ul>
+  <li><strong>Ollama (qwen3:32b)</strong> truncates anything past <code>num_ctx</code> and hallucinates from the surviving fragment — we saw a confident, well-formatted summary of a non-existent Philippines Bible-translation project.</li>
+  <li><strong>Anthropic (Sonnet 4.6)</strong> accepts the full prompt and bills every token at $3/MTok input. A multi-turn chat burned through Anthropic credit much faster than the size of the work justified.</li>
+  <li><strong>Both</strong> get slower per turn as history accumulates, because prompt eval scales with input length.</li>
+</ul>
+<p>
+  The fix is structural, in the harness — not a guard, not a warning, not a bigger context window. State should carry references; tools should
+  carry content; sub-agents should be isolated. Four PRs, mergeable independently, with the largest leverage first.
+</p>
+
+<h2>2. Current pipeline — what happens today</h2>
+
+<figure class="svg-wrap">
+<svg viewBox="0 0 920 460" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Current pipeline sequence">
+  <style>
+    .lane { fill: #f4f4f5; stroke: #e4e4e7; }
+    .lane-label { font: 600 13px var(--mono, monospace); fill: #18181b; }
+    .actor { fill: #ffffff; stroke: #18181b; stroke-width: 1.5; }
+    .actor-label { font: 600 12px var(--sans, sans-serif); fill: #18181b; text-anchor: middle; }
+    .arrow { stroke: #18181b; stroke-width: 1.5; fill: none; }
+    .arrow-dashed { stroke: #71717a; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; }
+    .arrow-warn { stroke: #b91c1c; stroke-width: 1.8; fill: none; }
+    .note { font: 12px var(--sans, sans-serif); fill: #18181b; }
+    .note-muted { font: 11px var(--mono, monospace); fill: #71717a; }
+    .pill-red { fill: #fee2e2; stroke: #b91c1c; }
+    .pill-amber { fill: #fef3c7; stroke: #f59e0b; }
+  </style>
+
+  <!-- lanes -->
+  <rect class="lane" x="10"  y="20" width="160" height="420"/>
+  <rect class="lane" x="180" y="20" width="160" height="420"/>
+  <rect class="lane" x="350" y="20" width="160" height="420"/>
+  <rect class="lane" x="520" y="20" width="180" height="420"/>
+  <rect class="lane" x="710" y="20" width="200" height="420"/>
+
+  <text class="lane-label" x="90"  y="42" text-anchor="middle">Browser</text>
+  <text class="lane-label" x="260" y="42" text-anchor="middle">FastAPI</text>
+  <text class="lane-label" x="430" y="42" text-anchor="middle">langgraph dev</text>
+  <text class="lane-label" x="610" y="42" text-anchor="middle">ETL Middleware</text>
+  <text class="lane-label" x="810" y="42" text-anchor="middle">Orchestrator → LLM</text>
+
+  <!-- step 1: user sends -->
+  <text class="note" x="20" y="80">User sends message</text>
+  <line class="arrow" x1="100" y1="90" x2="240" y2="90"/>
+  <polygon points="240,90 232,86 232,94" fill="#18181b"/>
+  <text class="note-muted" x="105" y="105">POST /api/projects/{id}/runs</text>
+
+  <!-- step 2: API → langgraph -->
+  <line class="arrow" x1="320" y1="90" x2="400" y2="90"/>
+  <polygon points="400,90 392,86 392,94" fill="#18181b"/>
+  <text class="note-muted" x="325" y="105">client.runs.stream(...)</text>
+
+  <!-- step 3: ETL fan-out -->
+  <line class="arrow" x1="490" y1="135" x2="580" y2="135"/>
+  <polygon points="580,135 572,131 572,139" fill="#18181b"/>
+  <text class="note" x="495" y="125">abefore_agent</text>
+  <text class="note-muted" x="495" y="150">stash to state</text>
+
+  <!-- ETL middleware fetches from API -->
+  <path class="arrow-dashed" d="M 600,165 Q 500,200 320,170"/>
+  <polygon points="320,170 328,166 328,174" fill="#71717a"/>
+  <text class="note-muted" x="380" y="200">/analyze × 222</text>
+  <text class="note-muted" x="380" y="215">/transcribe × 3</text>
+
+  <!-- state dump red pill -->
+  <rect class="pill-red" x="525" y="240" width="170" height="56" rx="6"/>
+  <text class="note" x="610" y="260" text-anchor="middle">state.image_analyses</text>
+  <text class="note" x="610" y="276" text-anchor="middle">state.transcripts</text>
+  <text class="note-muted" x="610" y="292" text-anchor="middle">~60,000 tokens of content</text>
+
+  <!-- step 4: orchestrator first turn → state serialized into prompt -->
+  <line class="arrow-warn" x1="695" y1="265" x2="770" y2="265"/>
+  <polygon points="770,265 762,261 762,269" fill="#b91c1c"/>
+  <text class="note-muted" x="700" y="255" fill="#b91c1c">state visible to model</text>
+
+  <!-- LLM box -->
+  <rect class="pill-amber" x="725" y="290" width="170" height="120" rx="6"/>
+  <text class="note" x="810" y="310" text-anchor="middle">Model input on turn 1</text>
+  <text class="note-muted" x="735" y="332">System prompt:  3,300 tok</text>
+  <text class="note-muted" x="735" y="350">Tool schemas:   2,600 tok</text>
+  <text class="note-muted" x="735" y="368">State dump:    60,000 tok</text>
+  <text class="note-muted" x="735" y="386">User message:      30 tok</text>
+  <text class="note" x="735" y="406" font-weight="600">total ≈ 66,000 tok</text>
+
+  <!-- result note bottom -->
+  <text class="note-muted" x="20"  y="430">Ollama: truncated to last num_ctx tokens → hallucinates</text>
+  <text class="note-muted" x="525" y="430" fill="#b91c1c">Sonnet: bills full 66 K tokens × $3/MTok = $0.20 per call</text>
+</svg>
+<figcaption>fig. 1 — current first-turn flow. Red arrow marks where state content reaches the LLM.</figcaption>
+</figure>
+
+<h3>Where the prompt actually comes from</h3>
+<table>
+  <thead><tr><th>Source</th><th>Tokens (typical)</th><th>Scales with…</th></tr></thead>
+  <tbody>
+    <tr><td><code>SYSTEM_PROMPT_TEMPLATE</code> in <code>graph.py</code></td><td>3,268</td><td>constant</td></tr>
+    <tr><td>Harness profile suffix (qwen3)</td><td>528</td><td>constant</td></tr>
+    <tr><td>13 tool schemas</td><td>~2,600</td><td>tool count</td></tr>
+    <tr><td><code>state.image_analyses</code> serialized into agent context</td><td>~60,000</td><td><strong>n_photos</strong></td></tr>
+    <tr><td><code>state.transcripts</code></td><td>~3,000</td><td><strong>n_audio</strong></td></tr>
+    <tr><td>Chat history</td><td>varies</td><td>n_turns</td></tr>
+    <tr><td><strong>Total on turn 1, project at 222 photos</strong></td><td><strong>≈ 69,000</strong></td><td></td></tr>
+  </tbody>
+</table>
+
+<div class="callout bad">
+  <strong>Ceiling on a 3090:</strong> num_ctx=30,720 (probed empirically — 32,768 OOMs the runner). The first-turn prompt is more than 2× the ceiling. Truncation is silent.
+</div>
+
+<h2>3. Token budget — visual proof</h2>
+
+<figure class="svg-wrap">
+<svg viewBox="0 0 920 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Token budget today vs. after fix">
+  <style>
+    .axis { stroke: #18181b; stroke-width: 1; }
+    .tick { stroke: #e4e4e7; stroke-width: 1; }
+    .tick-label { font: 11px var(--mono, monospace); fill: #71717a; }
+    .bar-system { fill: #94a3b8; }
+    .bar-tools  { fill: #64748b; }
+    .bar-state  { fill: #b91c1c; }
+    .bar-user   { fill: #1d4ed8; }
+    .bar-good   { fill: #15803d; }
+    .label-bar  { font: 600 12px var(--sans, sans-serif); fill: #18181b; }
+    .ceiling    { stroke: #f59e0b; stroke-width: 2; stroke-dasharray: 6 4; }
+    .ceiling-label { font: 11px var(--mono, monospace); fill: #b45309; }
+  </style>
+
+  <!-- y-axis ticks at 0, 10k, 20k, 30k, 40k, 50k, 60k, 70k tokens -->
+  <line class="axis" x1="120" y1="20" x2="120" y2="260"/>
+  <line class="axis" x1="120" y1="260" x2="900" y2="260"/>
+  <g>
+    <text class="tick-label" x="110" y="265" text-anchor="end">0</text>
+    <line class="tick" x1="120" y1="225" x2="900" y2="225"/><text class="tick-label" x="110" y="230" text-anchor="end">10k</text>
+    <line class="tick" x1="120" y1="190" x2="900" y2="190"/><text class="tick-label" x="110" y="195" text-anchor="end">20k</text>
+    <line class="tick" x1="120" y1="155" x2="900" y2="155"/><text class="tick-label" x="110" y="160" text-anchor="end">30k</text>
+    <line class="tick" x1="120" y1="120" x2="900" y2="120"/><text class="tick-label" x="110" y="125" text-anchor="end">40k</text>
+    <line class="tick" x1="120" y1="85"  x2="900" y2="85" /><text class="tick-label" x="110" y="90"  text-anchor="end">50k</text>
+    <line class="tick" x1="120" y1="50"  x2="900" y2="50" /><text class="tick-label" x="110" y="55"  text-anchor="end">60k</text>
+    <line class="tick" x1="120" y1="15"  x2="900" y2="15" /><text class="tick-label" x="110" y="20"  text-anchor="end">70k</text>
+  </g>
+
+  <!-- ceiling line at 30,720 (≈ y=155) -->
+  <line class="ceiling" x1="120" y1="153" x2="900" y2="153"/>
+  <text class="ceiling-label" x="900" y="148" text-anchor="end">num_ctx=30,720 (Ollama hard wall on 3090)</text>
+
+  <!-- BEFORE bar — 222 photos, current pipeline -->
+  <!-- stacked: system 3268 (=y diff 11.4px), tools 2600 (=9px), state 60000 (=210px), transcripts 3000 (=10.5px) -->
+  <g>
+    <!-- baseline 260 -->
+    <rect class="bar-system" x="200" y="248.6" width="160" height="11.4"/>
+    <rect class="bar-tools"  x="200" y="239.5" width="160" height="9.1"/>
+    <rect class="bar-state"  x="200" y="29.5"  width="160" height="210"/>
+    <rect class="bar-user"   x="200" y="29.4"  width="160" height="0.1"/>
+    <text class="label-bar"  x="280" y="280" text-anchor="middle">Today — turn 1</text>
+    <text class="tick-label" x="280" y="295" text-anchor="middle">~69 K tokens · clips at 30 K</text>
+  </g>
+
+  <!-- AFTER bar — proposed -->
+  <!-- system 3268, tools 2600, summary 150, user 30 -->
+  <g>
+    <rect class="bar-system" x="600" y="248.6" width="160" height="11.4"/>
+    <rect class="bar-tools"  x="600" y="239.5" width="160" height="9.1"/>
+    <rect class="bar-good"   x="600" y="238.9" width="160" height="0.6"/>
+    <text class="label-bar"  x="680" y="280" text-anchor="middle">After harness fix — turn 1</text>
+    <text class="tick-label" x="680" y="295" text-anchor="middle">~6.1 K tokens · 80 % headroom</text>
+  </g>
+
+  <!-- title -->
+  <text class="label-bar" x="500" y="14" text-anchor="middle">First-turn prompt size, 222-photo project</text>
+</svg>
+<div class="legend">
+  <span><span class="swatch" style="background:#94a3b8"></span>System prompt</span>
+  <span><span class="swatch" style="background:#64748b"></span>Tool schemas</span>
+  <span><span class="swatch" style="background:#b91c1c"></span>State content (the bloat)</span>
+  <span><span class="swatch" style="background:#15803d"></span>State summary (post-fix)</span>
+  <span><span class="swatch" style="background:#f59e0b"></span>Ollama hard ceiling</span>
+</div>
+<figcaption>fig. 2 — same project, same first turn, two architectures.</figcaption>
+</figure>
+
+<h2>4. Why it happens — the actual leak points</h2>
+
+<h3>Leak 1: the ETL state schema carries content</h3>
+<p>From <code>apps/agent/src/confitt_agent/middleware/etl.py</code>:</p>
+<pre><code>class _ETLAgentState(AgentState[Any]):
+    project_id: NotRequired[str]
+    photo_artifact_ids: NotRequired[list[str]]
+    audio_artifact_ids: NotRequired[list[str]]
+    image_analyses: NotRequired[dict[str, dict[str, Any]]]   # ← 222 × ~400 tok
+    transcripts: NotRequired[dict[str, dict[str, Any]]]      # ← 3 × ~1k tok
+    _etl_complete: NotRequired[Annotated[bool, PrivateStateAttr]]</code></pre>
+<p>
+  Each entry in <code>image_analyses</code> is a row from the API's <code>/analyze</code> endpoint — caption, bullets, OCR raw text, visual summary, layout description.
+  The ETL middleware writes <em>all 222 rows</em> into state. When LangGraph serializes state for the model, those rows pass through verbatim.
+</p>
+
+<h3>Leak 2: the system prompt tells the model to read state directly</h3>
+<p>From <code>graph.py:244-248</code> and <code>graph.py:444-446</code>:</p>
+<pre><code>- state["image_analyses"]: dict mapping each photo artifact_id to its
+  analysis row (caption, bullets, raw_text, visual_summary, layout).
+- state["transcripts"]: dict mapping each audio artifact_id to its
+  transcript row (text, segments, duration_sec).
+
+# Sub-agent dispatch instructions further down:
+Dispatch task("theme-discovery-agent", "&lt;{ocr, transcripts, external} JSON&gt;")
+— `ocr` is the values of state["image_analyses"],
+`transcripts` is values of state["transcripts"].</code></pre>
+<p>
+  The prompt explicitly invites the model to inline state values into sub-agent dispatch payloads. Even when the orchestrator
+  itself wouldn't blow up, this pattern guarantees that the bloat propagates into every sub-agent context too.
+</p>
+
+<h3>Leak 3: no tool result size discipline</h3>
+<p>From <code>tools/host_tools.py</code>, the read tools currently in the orchestrator's whitelist:</p>
+<table>
+  <thead><tr><th>Tool</th><th>Returns</th><th>Cap?</th></tr></thead>
+  <tbody>
+    <tr><td><code>list_slides</code></td><td>All slides in the deck</td><td>none</td></tr>
+    <tr><td><code>get_slide</code></td><td>One slide by ID</td><td>n/a</td></tr>
+    <tr><td><code>search_image_analyses</code></td><td>Top-k by similarity</td><td>k=10 default ✓</td></tr>
+  </tbody>
+</table>
+<p>
+  Only <code>search_image_analyses</code> already has a limit. Slides currently top out at 14 so <code>list_slides</code> is
+  fine in practice today — but the pattern is fragile, and any new "list everything" tool added later will reintroduce the problem.
+</p>
+
+<h2>5. What the harness should look like</h2>
+
+<figure class="svg-wrap">
+<svg viewBox="0 0 920 380" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Proposed architecture">
+  <style>
+    .box { fill: #ffffff; stroke: #18181b; stroke-width: 1.5; }
+    .box-state { fill: #dcfce7; stroke: #15803d; }
+    .box-tool  { fill: #e0e7ff; stroke: #1d4ed8; }
+    .box-db    { fill: #f4f4f5; stroke: #71717a; }
+    .box-bad   { fill: #fee2e2; stroke: #b91c1c; stroke-dasharray: 4 3; }
+    .box-label { font: 600 13px var(--sans, sans-serif); fill: #18181b; text-anchor: middle; }
+    .box-sub   { font: 11px var(--mono, monospace); fill: #71717a; text-anchor: middle; }
+    .arrow     { stroke: #18181b; stroke-width: 1.5; fill: none; }
+    .arrow-dash { stroke: #71717a; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; }
+    .arrow-x   { stroke: #b91c1c; stroke-width: 2; fill: none; }
+    .title     { font: 600 14px var(--sans, sans-serif); fill: #18181b; }
+  </style>
+
+  <!-- Orchestrator -->
+  <rect class="box" x="380" y="40" width="160" height="60" rx="6"/>
+  <text class="box-label" x="460" y="65">Orchestrator</text>
+  <text class="box-sub"   x="460" y="84">qwen3:32b / Sonnet</text>
+
+  <!-- compact state -->
+  <rect class="box-state" x="170" y="40" width="170" height="60" rx="6"/>
+  <text class="box-label" x="255" y="60">state (summary only)</text>
+  <text class="box-sub"   x="255" y="76">photo_count=222</text>
+  <text class="box-sub"   x="255" y="90">audio_count=3</text>
+
+  <!-- read tools whitelist -->
+  <rect class="box-tool" x="580" y="40" width="200" height="60" rx="6"/>
+  <text class="box-label" x="680" y="60">read tools (paginated)</text>
+  <text class="box-sub"   x="680" y="78">index · search · get_one · list(limit)</text>
+
+  <!-- DB at bottom -->
+  <rect class="box-db" x="280" y="290" width="360" height="60" rx="6"/>
+  <text class="box-label" x="460" y="310">Postgres (image_analyses, transcripts, deck_slides)</text>
+  <text class="box-sub"   x="460" y="328">single source of truth — never inlined into messages</text>
+
+  <!-- sub-agents -->
+  <rect class="box" x="60"  y="180" width="180" height="60" rx="6"/>
+  <text class="box-label" x="150" y="200">theme-discovery</text>
+  <text class="box-sub"   x="150" y="218">own 30 K context</text>
+
+  <rect class="box" x="380" y="180" width="160" height="60" rx="6"/>
+  <text class="box-label" x="460" y="200">evidence-checker</text>
+  <text class="box-sub"   x="460" y="218">own 30 K context</text>
+
+  <rect class="box" x="600" y="180" width="180" height="60" rx="6"/>
+  <text class="box-label" x="690" y="200">insight-synthesizer</text>
+  <text class="box-sub"   x="690" y="218">own 30 K context</text>
+
+  <!-- arrows: state → orchestrator (compact only) -->
+  <line class="arrow" x1="345" y1="70" x2="375" y2="70"/>
+  <polygon points="375,70 367,66 367,74" fill="#18181b"/>
+
+  <!-- orchestrator → tools -->
+  <line class="arrow" x1="545" y1="70" x2="575" y2="70"/>
+  <polygon points="575,70 567,66 567,74" fill="#18181b"/>
+
+  <!-- tools → DB -->
+  <line class="arrow" x1="680" y1="105" x2="500" y2="285"/>
+  <polygon points="502,285 502,277 510,281" fill="#18181b"/>
+
+  <!-- orchestrator → sub-agents (dispatch: query/IDs, not raw payload) -->
+  <line class="arrow" x1="430" y1="105" x2="200" y2="175"/>
+  <polygon points="202,175 199,168 209,168" fill="#18181b"/>
+  <line class="arrow" x1="460" y1="105" x2="460" y2="175"/>
+  <polygon points="460,175 456,167 464,167" fill="#18181b"/>
+  <line class="arrow" x1="490" y1="105" x2="660" y2="175"/>
+  <polygon points="660,175 651,168 661,170" fill="#18181b"/>
+
+  <!-- sub-agents → DB independently -->
+  <line class="arrow-dash" x1="150" y1="240" x2="350" y2="290"/>
+  <line class="arrow-dash" x1="460" y1="240" x2="460" y2="285"/>
+  <line class="arrow-dash" x1="690" y1="240" x2="570" y2="290"/>
+
+  <!-- Forbidden arrow (red X): DB → state.image_analyses (the old path) -->
+  <path class="arrow-x" d="M 280 320 Q 200 320 200 100"/>
+  <line class="arrow-x" x1="190" y1="60" x2="220" y2="90"/>
+  <line class="arrow-x" x1="220" y1="60" x2="190" y2="90"/>
+  <text class="box-sub" x="170" y="270" fill="#b91c1c">no inlining</text>
+
+  <!-- title bottom -->
+  <text class="title" x="460" y="370" text-anchor="middle">Proposed: state carries references, content stays in DB, tools mediate access</text>
+</svg>
+<figcaption>fig. 3 — proposed architecture. Dashed arrows are independent DB queries; solid arrows are state/tool flows.</figcaption>
+</figure>
+
+<h3>The three-tool read path</h3>
+<p>
+  State carries references only, so the orchestrator needs a clean way to find content. Three tools, each with a distinct
+  use case — together they replicate how a person would explore the project: <em>scan, then search, then drill in.</em>
+</p>
+<table>
+  <thead>
+    <tr><th>Tool</th><th>Returns</th><th>When the agent calls it</th><th>Typical token cost</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>list_artifact_index(kind, limit, offset)</code></td>
+      <td>One line per artifact — <code>id | caption (80 chars)</code> for photos, <code>id | duration | first sentence</code> for audio</td>
+      <td>"What's in this project?" — broad scan, planning multi-step work</td>
+      <td>~80 tok per row → ~1.6 K at default <code>limit=20</code></td>
+    </tr>
+    <tr>
+      <td><code>search_image_analyses(query, limit)</code></td>
+      <td>Top-k semantic matches, full analysis rows</td>
+      <td>"Find slides about X" — topical retrieval</td>
+      <td>~400 tok per row × <code>limit=10</code> = ~4 K</td>
+    </tr>
+    <tr>
+      <td><code>get_image_analysis(artifact_id)</code></td>
+      <td>One full row (caption, bullets, raw_text, visual_summary)</td>
+      <td>"I picked this one, give me details" — focused fetch after a scan or search</td>
+      <td>~400 tok</td>
+    </tr>
+  </tbody>
+</table>
+<p>
+  The orchestrator's strategy on a fresh turn becomes obvious: if the user asks <em>what's here</em>, call
+  <code>list_artifact_index</code>; if they ask <em>about a topic</em>, call <code>search_image_analyses</code>; if they
+  reference <em>a specific item</em>, call <code>get_image_analysis</code>. The tool name does the explaining.
+</p>
+
+<h2>6. The four PRs</h2>
+
+<div class="cards">
+
+  <div class="card">
+    <div class="id">PR A · highest leverage</div>
+    <h3>State trim</h3>
+    <p>The ETL middleware stops writing raw analysis/transcript rows to state. It writes a compact summary instead: counts + ordered artifact_id lists.</p>
+    <div class="meta">
+      <span><span class="dot amber"></span>medium risk</span>
+      <span>~½ day</span>
+      <span>state schema</span>
+    </div>
+    <h4>Files</h4>
+    <ul>
+      <li><code>middleware/etl.py</code> — change <code>_ETLAgentState</code>, change what <code>abefore_agent</code> writes</li>
+      <li><code>graph.py</code> — system prompt no longer references <code>state["image_analyses"]</code></li>
+    </ul>
+    <h4>Risk</h4>
+    <p>Any existing consumer that reads <code>state["image_analyses"]</code> directly breaks. Sub-agent dispatch payloads currently quote state values — they switch to passing artifact_id lists.</p>
+    <h4>Verifies by</h4>
+    <p><code>prompt_eval_count</code> on first turn drops from ~60 K to under 6 K. New unit test asserts state has counts/IDs only.</p>
+  </div>
+
+  <div class="card">
+    <div class="id">PR B · parallel to A</div>
+    <h3>Tool result discipline</h3>
+    <p>Adds the at-a-glance read path: <code>list_artifact_index(kind, limit, offset)</code> returns one-line summaries per artifact, paginated. <code>get_image_analysis(artifact_id)</code> fetches a single full row by ID. Every existing <code>list_*</code> tool gets a hard <code>limit</code> default. The orchestrator never receives unbounded results.</p>
+    <div class="meta">
+      <span><span class="dot green"></span>low risk</span>
+      <span>~1 day</span>
+      <span>tools/host_tools.py</span>
+    </div>
+    <h4>Files</h4>
+    <ul>
+      <li><code>tools/host_tools.py</code> — new <code>list_artifact_index</code>, new <code>get_image_analysis</code>, default <code>limit</code> on <code>list_slides</code> and any future <code>list_*</code></li>
+      <li><code>tools/router.py</code> — register the new tools in the orchestrator and sub-agent whitelists</li>
+    </ul>
+    <h4>Risk</h4>
+    <p>Low — current callers either pass no arg (default kicks in) or are updated. Tests pin defaults.</p>
+    <h4>Verifies by</h4>
+    <p>Schema test asserts every <code>list_*</code> tool has a <code>limit</code> parameter with default ≤ 50. Integration test that <code>list_artifact_index</code> returns ≤ <code>limit</code> rows and a continuation offset.</p>
+  </div>
+
+  <div class="card">
+    <div class="id">PR C · ties A+B together</div>
+    <h3>System prompt audit</h3>
+    <p>Rewrite the orchestrator instructions to describe the search-based read path. Drop language that points at state contents. Update sub-agent dispatch instructions to pass IDs, not payloads.</p>
+    <div class="meta">
+      <span><span class="dot green"></span>low risk</span>
+      <span>~1-2 hr</span>
+      <span>graph.py</span>
+    </div>
+    <h4>Files</h4>
+    <ul>
+      <li><code>graph.py</code> — <code>SYSTEM_PROMPT_TEMPLATE</code> sections at lines 228, 244-248, 278, 294, 444-446</li>
+    </ul>
+    <h4>Risk</h4>
+    <p>Lowest in the stack — text edits, no behavior change in code. The risk is wording quality, measurable on the eval set.</p>
+    <h4>Verifies by</h4>
+    <p>Eval-row regression check (when harness lands); for now, a smoke chat where the orchestrator successfully uses <code>search_image_analyses</code> instead of expecting state.</p>
+  </div>
+
+  <div class="card">
+    <div class="id">PR D · biggest blast radius</div>
+    <h3>Sub-agent contract</h3>
+    <p>Sub-agents stop receiving raw payloads from orchestrator state. The dispatch protocol becomes "here is a query / list of artifact IDs"; the sub-agent fetches what it needs from DB or via search tools in its own context window.</p>
+    <div class="meta">
+      <span><span class="dot red"></span>high risk</span>
+      <span>~2 days</span>
+      <span>subagents/, graph.py</span>
+    </div>
+    <h4>Files</h4>
+    <ul>
+      <li><code>subagents/__init__.py</code> + each sub-agent's tool whitelist</li>
+      <li><code>graph.py</code> dispatch instructions</li>
+      <li>Tool router — sub-agents need same paginated read tools as the orchestrator</li>
+    </ul>
+    <h4>Risk</h4>
+    <p>Highest. Touches the sub-agent dispatch contract that the orchestrator system prompt encodes. Requires updating <code>task("theme-discovery-agent", ...)</code> call shapes and the sub-agent prompts.</p>
+    <h4>Verifies by</h4>
+    <p>Run a real theme-discovery dispatch end-to-end; verify each sub-agent's own <code>prompt_eval_count</code> stays under 8 K.</p>
+  </div>
+
+</div>
+
+<h3>Ordering and dependencies</h3>
+<figure class="svg-wrap">
+<svg viewBox="0 0 920 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="PR ordering">
+  <style>
+    .node { fill: #ffffff; stroke: #18181b; stroke-width: 1.5; rx: 6; }
+    .node-a { fill: #fef3c7; stroke: #b45309; }
+    .node-b { fill: #dcfce7; stroke: #15803d; }
+    .node-c { fill: #dcfce7; stroke: #15803d; }
+    .node-d { fill: #fee2e2; stroke: #b91c1c; }
+    .node-label { font: 600 14px var(--sans, sans-serif); fill: #18181b; }
+    .node-sub   { font: 11px var(--mono, monospace); fill: #71717a; }
+    .dep-arrow  { stroke: #18181b; stroke-width: 1.5; fill: none; }
+    .dep-arrow-dash { stroke: #71717a; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; }
+  </style>
+
+  <!-- PR A -->
+  <rect class="node node-a" x="50"  y="60" width="180" height="80" rx="6"/>
+  <text class="node-label" x="140" y="92" text-anchor="middle">A · State trim</text>
+  <text class="node-sub"   x="140" y="112" text-anchor="middle">~½ day · medium risk</text>
+  <text class="node-sub"   x="140" y="126" text-anchor="middle">biggest token win</text>
+
+  <!-- PR B -->
+  <rect class="node node-b" x="50"  y="180" width="180" height="0" rx="6"/>
+  <rect class="node node-b" x="280" y="60" width="180" height="80" rx="6"/>
+  <text class="node-label" x="370" y="92" text-anchor="middle">B · Tool discipline</text>
+  <text class="node-sub"   x="370" y="112" text-anchor="middle">~½ day · low risk</text>
+  <text class="node-sub"   x="370" y="126" text-anchor="middle">parallel to A</text>
+
+  <!-- PR C -->
+  <rect class="node node-c" x="510" y="60" width="180" height="80" rx="6"/>
+  <text class="node-label" x="600" y="92" text-anchor="middle">C · Prompt audit</text>
+  <text class="node-sub"   x="600" y="112" text-anchor="middle">~1-2 hr · low risk</text>
+  <text class="node-sub"   x="600" y="126" text-anchor="middle">after A + B merge</text>
+
+  <!-- PR D -->
+  <rect class="node node-d" x="740" y="60" width="160" height="80" rx="6"/>
+  <text class="node-label" x="820" y="92" text-anchor="middle">D · Sub-agents</text>
+  <text class="node-sub"   x="820" y="112" text-anchor="middle">~2 days · high risk</text>
+  <text class="node-sub"   x="820" y="126" text-anchor="middle">after A merges</text>
+
+  <!-- arrows -->
+  <line class="dep-arrow" x1="230" y1="100" x2="280" y2="100"/>
+  <polygon points="280,100 272,96 272,104" fill="#18181b"/>
+  <line class="dep-arrow" x1="460" y1="100" x2="510" y2="100"/>
+  <polygon points="510,100 502,96 502,104" fill="#18181b"/>
+  <line class="dep-arrow" x1="690" y1="100" x2="740" y2="100"/>
+  <polygon points="740,100 732,96 732,104" fill="#18181b"/>
+
+  <!-- A → D dotted dependency -->
+  <path class="dep-arrow-dash" d="M 140,60 Q 140,20 820,20 L 820,60"/>
+  <text class="node-sub" x="480" y="14" text-anchor="middle">A unblocks D</text>
+
+  <!-- title -->
+  <text class="node-label" x="460" y="180" text-anchor="middle">Recommended merge order: A, B, C, D</text>
+  <text class="node-sub"   x="460" y="200" text-anchor="middle">A &amp; B can ship in parallel · C is the cheap follow-up · D waits for A</text>
+</svg>
+<figcaption>fig. 4 — PR ordering. Solid = merge dependency, dashed = blocking dependency without merge-ordering implication.</figcaption>
+</figure>
+
+<h2>7. Before / after, side by side</h2>
+
+<h3>State schema</h3>
+<div class="split">
+  <div>
+    <h4><span class="pill before">before</span> bloated</h4>
+    <pre><code>class _ETLAgentState(AgentState[Any]):
+    project_id: NotRequired[str]
+    photo_artifact_ids: NotRequired[list[str]]
+    audio_artifact_ids: NotRequired[list[str]]
+    image_analyses: NotRequired[
+        dict[str, dict[str, Any]]
+    ]   # ← 60 K tokens at 222 photos
+    transcripts: NotRequired[
+        dict[str, dict[str, Any]]
+    ]
+    _etl_complete: NotRequired[...]
+</code></pre>
+  </div>
+  <div>
+    <h4><span class="pill after">after</span> compact</h4>
+    <pre><code>class _ETLAgentState(AgentState[Any]):
+    project_id: NotRequired[str]
+    photo_artifact_ids: NotRequired[list[str]]
+    audio_artifact_ids: NotRequired[list[str]]
+    photo_count: NotRequired[int]
+    audio_count: NotRequired[int]
+    photos_indexed: NotRequired[bool]
+    audio_indexed: NotRequired[bool]
+    _etl_complete: NotRequired[...]
+    # No content. Tools query DB for content.
+</code></pre>
+  </div>
+</div>
+
+<h3>System prompt</h3>
+<div class="split">
+  <div>
+    <h4><span class="pill before">before</span> points at state</h4>
+    <pre><code>Photos live in `image_analyses`;
+audio lives in `transcripts`.
+
+- state["image_analyses"]: dict mapping
+  each photo artifact_id to its analysis
+  row (caption, bullets, raw_text, ...)
+- state["transcripts"]: dict mapping
+  each audio artifact_id to its
+  transcript row ...
+
+Reference state["image_analyses"] /
+["transcripts"] for content.</code></pre>
+  </div>
+  <div>
+    <h4><span class="pill after">after</span> points at tools</h4>
+    <pre><code>You have 222 photo analyses and 3
+audio transcripts indexed in the
+project's data store. They are NOT
+in your context — query them.
+
+For a quick scan of what's in the
+project, call
+list_artifact_index(limit=20).
+To find content relevant to a topic,
+call search_image_analyses(query=...).
+To fetch one specific full row, call
+get_image_analysis(artifact_id=...).
+Never inline analyses in messages.</code></pre>
+  </div>
+</div>
+
+<h3>Sub-agent dispatch</h3>
+<div class="split">
+  <div>
+    <h4><span class="pill before">before</span> passes payload</h4>
+    <pre><code>task(
+  "theme-discovery-agent",
+  json.dumps({
+    "ocr": list(state["image_analyses"].values()),
+    "transcripts": list(state["transcripts"].values()),
+    "external": external_findings,
+  }),
+)
+# ~60 K tokens just in the dispatch arg</code></pre>
+  </div>
+  <div>
+    <h4><span class="pill after">after</span> passes IDs</h4>
+    <pre><code>task(
+  "theme-discovery-agent",
+  json.dumps({
+    "artifact_ids": state["photo_artifact_ids"],
+    "audio_ids": state["audio_artifact_ids"],
+    "external_query": "...",
+  }),
+)
+# &lt;1 K tokens · sub-agent queries DB itself</code></pre>
+  </div>
+</div>
+
+<h2>8. Cost projection</h2>
+<p>Assumes a 5-turn conversation on a 222-photo project. Each turn adds a user message and one tool round-trip. Numbers are
+   approximate but the ratios are what matter.</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Turn</th>
+      <th>Today input (tok)</th>
+      <th>After fix input (tok)</th>
+      <th>Today Sonnet cost</th>
+      <th>After-fix Sonnet cost</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>1 (incl. one <code>list_artifact_index</code> call)</td><td>69,000</td><td>7,700</td><td>$0.207</td><td>$0.023</td></tr>
+    <tr><td>2</td><td>74,000</td><td>8,400</td><td>$0.222</td><td>$0.025</td></tr>
+    <tr><td>3</td><td>79,000</td><td>9,000</td><td>$0.237</td><td>$0.027</td></tr>
+    <tr><td>4</td><td>84,000</td><td>9,600</td><td>$0.252</td><td>$0.029</td></tr>
+    <tr><td>5</td><td>89,000</td><td>10,200</td><td>$0.267</td><td>$0.031</td></tr>
+    <tr><td><strong>Total / chat</strong></td><td><strong>395,000</strong></td><td><strong>44,900</strong></td><td><strong>$1.185</strong></td><td><strong>$0.135</strong></td></tr>
+  </tbody>
+</table>
+
+<div class="callout good">
+  <strong>≈ 8.8× cheaper per chat on Sonnet 4.6</strong> with the harness fix (after counting the <code>list_artifact_index</code> call on turn 1 staying in history for subsequent turns). A $20 credit moves from ~16 chats to ~148 chats.
+  On Ollama the cost is free either way, but the agent stops hallucinating and starts producing usable output.
+</div>
+<p style="font-size: 13px; color: var(--muted);">
+  The index call on turn 1 (~1.6 K tokens) lives in the message history for the rest of the conversation, so it's a one-time cost
+  per chat that amortizes across turns. If the agent re-scans mid-chat, add another ~1.6 K — still well inside the 30 K budget.
+</p>
+
+<h2>9. What this plan deliberately does <em>not</em> do</h2>
+<ul>
+  <li><strong>It doesn't add a TokenBudgetMiddleware.</strong> Monitoring would only surface the same symptom. Fix the source instead.</li>
+  <li><strong>It doesn't change the model.</strong> qwen3:32b and Sonnet both get faster/cheaper without a swap.</li>
+  <li><strong>It doesn't enable KV-cache quantization.</strong> That would help Ollama specifically but is a separate, orthogonal lever. Worth doing later; not needed if the prompt fits comfortably.</li>
+  <li><strong>It doesn't touch the security invariants</strong> (untrusted-content wrap, capability gating, interrupts). Those are unaffected — state shape is internal, the wire shapes don't change.</li>
+  <li><strong>It doesn't change the API or the database schema.</strong> All four PRs are agent-side only. The API's <code>/analyze</code> + <code>/transcribe</code> endpoints stay as-is and remain the source of truth.</li>
+</ul>
+
+<h2>10. Decision asks</h2>
+<ol>
+  <li><strong>Approve scope?</strong> Four PRs as described, A first, A+B in parallel acceptable.</li>
+  <li><strong>Compact state schema OK?</strong> Specifically: ETL drops the raw <code>image_analyses</code> / <code>transcripts</code> dicts and writes only counts + ordered ID lists. <em>No content in state.</em></li>
+  <li><strong>Three-tool read shape OK?</strong> <code>list_artifact_index(kind, limit, offset)</code> for at-a-glance, <code>search_image_analyses(query, limit)</code> for topical retrieval, <code>get_image_analysis(artifact_id)</code> for one full row. These three (plus the unchanged <code>list_slides</code> / <code>get_slide</code>) are the orchestrator's complete read surface for project content.</li>
+  <li><strong>Pagination defaults?</strong> <code>limit=20</code> for <code>list_artifact_index</code> (rows are small); <code>limit=10</code> for <code>search_image_analyses</code> (rows are bigger). Override per-tool if a real need surfaces.</li>
+  <li><strong>Sub-agent payload shape?</strong> Pass <code>{artifact_ids, audio_ids, external_query, ...}</code> in PR D. Sub-agents handle their own DB reads via the same three-tool stack.</li>
+</ol>
+
+<p style="margin-top: 48px; font-family: var(--mono); font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 16px;">
+End of plan · file: <code>docs/harness-improvement-plan.html</code> · open locally with any browser
+</p>
+
+</body>
+</html>

@@ -23,7 +23,7 @@
     },
     "dev": {
       "executor": "nx:run-commands",
-      "options": { "command": "uv run langgraph dev", "cwd": "apps/agent" }
+      "options": { "command": "uv run langgraph dev --no-reload", "cwd": "apps/agent" }
     }
   }
 }

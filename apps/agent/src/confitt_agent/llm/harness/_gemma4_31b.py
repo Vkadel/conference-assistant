@@ -26,6 +26,8 @@ skeleton-proposal flows. Consider a smaller fallback for sub-agent
 roles if iteration speed matters.
 """
 
+from typing import Any
+
 from deepagents.middleware.summarization import _DeepAgentsSummarizationMiddleware
 from deepagents.profiles.harness.harness_profiles import (
     HarnessProfile,
@@ -33,6 +35,14 @@ from deepagents.profiles.harness.harness_profiles import (
 )
 
 _KEY = "gemma4:31b"
+
+
+def _extra_middleware() -> list[Any]:
+    """Lazy factory — invoked at agent-build time, after settings load."""
+    from ...middleware import make_proactive_summarization  # noqa: PLC0415
+
+    return [make_proactive_summarization(f"ollama:{_KEY}")]
+
 
 _SUFFIX = """\
 <tool_call_protocol>
@@ -87,11 +97,9 @@ def register() -> None:
         _KEY,
         HarnessProfile(
             system_prompt_suffix=_SUFFIX,
-            # Our `default_middleware()` adds a model-aware
-            # SummarizationMiddleware sized to gemma's 256k context
-            # (clamped by our 16k `num_ctx` allocation). Drop
-            # deepagents' default copy (class-form — the string
-            # name is ambiguous with langchain's public class).
+            # Drop deepagents' before_model summarization; replace with
+            # our before_agent variant via extra_middleware.
             excluded_middleware=frozenset({_DeepAgentsSummarizationMiddleware}),
+            extra_middleware=_extra_middleware,
         ),
     )

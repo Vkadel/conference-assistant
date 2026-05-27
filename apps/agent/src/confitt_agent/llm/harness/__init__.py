@@ -25,6 +25,7 @@ auto-discovery; under this scheme an ImportError surfaces at startup.
 
 from . import (
     _anthropic_provider,
+    _deepseek_v4_pro_cloud,
     _gemma4_31b,
     _ollama_provider,
     _openai_provider,
@@ -32,6 +33,7 @@ from . import (
 )
 
 _REGISTRARS = (
+    _deepseek_v4_pro_cloud.register,
     _qwen3_32b.register,
     _gemma4_31b.register,
     _ollama_provider.register,

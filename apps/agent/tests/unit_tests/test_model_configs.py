@@ -45,7 +45,7 @@ def test_anthropic_does_not_receive_ollama_kwargs() -> None:
 
 
 def test_fallback_for_unknown_model() -> None:
-    """Unknown models get a conservative 8k / 5.5k fallback, not a crash.
+    """Unknown models get a conservative 8k fallback, not a crash.
 
     Defaults so summarization fires early on an unrecognized id rather
     than letting silent truncation happen.
@@ -53,7 +53,10 @@ def test_fallback_for_unknown_model() -> None:
     cfg = get_model_config("some-future-provider:future-model-v9")
     assert isinstance(cfg, ModelConfig)
     assert cfg.context_window == 8192
-    assert cfg.summarization_threshold == 5500
+    # summarization_threshold derives from context_window x summarization_fraction
+    # (default 0.5). 8192 x 0.5 = 4096.
+    assert cfg.summarization_threshold == 4096
+    assert cfg.summarization_fraction == 0.5
     # And the unknown id should NOT have leaked into the registry.
     assert "some-future-provider:future-model-v9" not in MODEL_CONFIGS
 

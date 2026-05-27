@@ -13,6 +13,8 @@ baseline of tool-call discipline to models that would otherwise inherit
 deepagents' Anthropic-shaped defaults.
 """
 
+from typing import Any
+
 from deepagents.middleware.summarization import _DeepAgentsSummarizationMiddleware
 from deepagents.profiles.harness.harness_profiles import (
     HarnessProfile,
@@ -30,6 +32,14 @@ will be treated as prose and discarded.
 </tool_call_protocol>"""
 
 
+def _extra_middleware() -> list[Any]:
+    """Lazy factory — uses the orchestrator's primary model as summarizer."""
+    from ...llm.availability import resolve_primary_model_id  # noqa: PLC0415
+    from ...middleware import make_proactive_summarization  # noqa: PLC0415
+
+    return [make_proactive_summarization(resolve_primary_model_id())]
+
+
 def register() -> None:
     """Register the provider-wide Ollama harness profile with deepagents."""
     register_harness_profile(
@@ -43,5 +53,6 @@ def register() -> None:
             # the string name is ambiguous with langchain's public
             # class).
             excluded_middleware=frozenset({_DeepAgentsSummarizationMiddleware}),
+            extra_middleware=_extra_middleware,
         ),
     )
