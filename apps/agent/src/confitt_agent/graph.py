@@ -46,9 +46,9 @@ from .subagents import (
 )
 from .tools import (
     add_slide,
-    apply_design_style,
     delete_slide,
     execute_skill_script,
+    get_design_style,
     get_image_analysis,
     get_slide,
     list_artifact_index,
@@ -242,6 +242,25 @@ The user's first message contains:
   - count of indexed photos / audio (the actual content is not in your
     context — it's in the data store; query it with tools)
 
+# Identifier discipline (do not skip this)
+
+Every tool that takes a `project_id` or a slide / artifact `id` requires
+the REAL UUID from this conversation — never an example, never a
+placeholder. Specifically:
+
+  - The `project_id` for every tool call is the `id` field of the
+    "project" JSON in the first user message. It is a UUID like
+    `ca30ebf1-519e-47d2-8c9d-bc21fa0c65d5`, NOT a string like
+    `project-123`, `<project_id>`, or `your-project-id`.
+  - Slide IDs and artifact IDs come from prior tool results in this
+    same conversation (e.g. `list_slides` returns each slide's `id`).
+    NEVER fabricate them. If you don't have a slide's id yet, call
+    `list_slides` first and pick the id from the result.
+  - If you find yourself about to write `project-123`, `slide-456`,
+    `<id>`, or any other obviously fake identifier — stop. Re-read the
+    user's first message and the most recent tool results. The real id
+    is there.
+
 # Reading project content
 
 Server-side ETL has already run before your first turn. Photo analyses
@@ -395,7 +414,7 @@ system: "make it look like Stripe", "use Airbnb style", "Linear vibes",
          brand.
        - When the user names a specific brand, find the EXACT matching
          entry in the list above (e.g. user says "use x.ai style" →
-         the list contains `x.ai` → call `apply_design_style("x.ai")`
+         the list contains `x.ai` → call `get_design_style("x.ai")`
          directly).
        - When the user's wording is fuzzy ("Notion vibes", "more
          modern", "fintech feel"), pick 2-3 candidates FROM THE LIST
@@ -420,7 +439,7 @@ system: "make it look like Stripe", "use Airbnb style", "Linear vibes",
        - Reply with: *"Want me to try [brand] on one slide first so you
          can see the look? Pick a slide to sample on, or I can add a
          new slide as the preview."*
-       - Wait for the user's pick before calling `apply_design_style`
+       - Wait for the user's pick before calling `get_design_style`
          or generating any HTML.
 
      **Skip the offer (apply directly) when**:
@@ -432,16 +451,18 @@ system: "make it look like Stripe", "use Airbnb style", "Linear vibes",
          slide titled X in Stripe style") — the new slide IS the
          sample; existing slides stay untouched.
 
-  3. **Load the spec.** Once a target is picked, call
-     `apply_design_style("<name>")`. The return is the brand's
+  3. **Get the spec.** Once a target is picked, call
+     `get_design_style("<name>")`. The return is the brand's
      `DESIGN.md` — YAML frontmatter with `colors:` and `typography:`
      tokens, then prose describing the design philosophy.
 
-  4. **Generate HTML using the spec.** Embed the brand's tokens as CSS
-     variables in each slide's `<style>` block: primary color for
-     headings/accents, body color for prose, surface colors for cards,
-     font stacks from the `typography:` scale. The slide should
-     visually read as the brand.
+  4. **Write the HTML.** Embed the brand's tokens as CSS variables
+     in each slide's `<style>` block: primary color for headings and
+     accents, body color for prose, surface colors for cards, font
+     stacks from the `typography:` scale. For EXISTING slides on the
+     target list: `get_slide(slide_id)` → compose new HTML →
+     `update_slide(slide_id, html_content=<new_html>)`. For NEW
+     slides: `add_slide(...)` with the spec-embedded HTML.
 
   5. **After a sample lands, ask for the next move.** Examples:
        *"How does [brand] feel on slide N? Want me to apply it to the
@@ -553,7 +574,7 @@ _AGENT_KWARGS: dict[str, Any] = {
         delete_slide,
         reorder_slides,
         list_design_styles,
-        apply_design_style,
+        get_design_style,
         list_artifact_index,
         get_image_analysis,
         search_image_analyses,

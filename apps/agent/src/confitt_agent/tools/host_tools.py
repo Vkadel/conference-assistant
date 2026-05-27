@@ -450,7 +450,7 @@ async def list_design_styles() -> str:
 
     Use this when the user asks "what design styles do you have?" or when
     you need to confirm a brand name exists before calling
-    `apply_design_style`. Returns Markdown bullets — one per entry, e.g.:
+    `get_design_style`. Returns Markdown bullets — one per entry, e.g.:
 
         - **airbnb** — A warm, generous consumer marketplace...
         - **stripe** — Developer-first fintech with vibrant violet accents...
@@ -466,7 +466,7 @@ async def list_design_styles() -> str:
 
 
 @tool
-async def apply_design_style(
+async def get_design_style(
     name: Annotated[
         str,
         "Brand/style name from the catalog (lowercase, e.g. 'airbnb', "
@@ -474,18 +474,13 @@ async def apply_design_style(
         "if you're not sure of the exact name.",
     ],
 ) -> str:
-    """Load a brand's design spec (color palette + typography + layout).
+    """Return a brand's design spec (color palette + typography + layout prose).
 
-    Returns the raw DESIGN.md content (YAML frontmatter + prose) sourced
-    from VoltAgent/awesome-design-md. Use the returned `colors:` tokens
-    and `typography:` rules when generating slide HTML for every
-    SUBSEQUENT `add_slide` / `update_slide` call — inline them as CSS
-    variables and matching font stacks in each slide's `<style>` block.
-
-    Going-forward only: do NOT rewrite existing slides unless the user
-    explicitly asks ("rewrite slide 3 in Stripe style"). If the user
-    later names a different style, call this again to load the new spec
-    and apply it to NEW slides from that point on.
+    Returns the raw DESIGN.md content (YAML frontmatter with `colors:`
+    and `typography:` tokens, then prose). To actually style a slide,
+    embed those tokens as CSS variables in slide HTML and call
+    `update_slide` (for an existing slide) or `add_slide` (for a new
+    one).
 
     Returns a friendly error message (not an exception) when the name
     isn't in the catalog so you can surface it to the user and suggest

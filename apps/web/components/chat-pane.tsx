@@ -452,6 +452,7 @@ export function ChatPane({
   // most recent one as the agent's live plan.
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [compacting, setCompacting] = useState<boolean>(false);
   const [input, setInput] = useState("");
   const [showDebug, setShowDebug] = useState(false);
   const seqRef = useRef(0);
@@ -560,6 +561,27 @@ export function ChatPane({
       setStatus("error");
       setError(dataStr);
       return true;
+    }
+
+    if (eventName === "custom") {
+      // Proactive-summarization middleware emits `kind: "compacting"`
+      // at the start of compaction and `"compacted"` (or
+      // `"compacting_failed"`) when it finishes, so the chat can show
+      // a "Compacting…" badge for the few-second window it takes the
+      // summarizer LLM to run.
+      try {
+        const parsed = JSON.parse(dataStr) as { data?: unknown } | unknown;
+        const inner =
+          parsed && typeof parsed === "object" && "data" in (parsed as object)
+            ? (parsed as { data?: unknown }).data
+            : parsed;
+        const kind = (inner as { kind?: string } | null)?.kind;
+        if (kind === "compacting") setCompacting(true);
+        else if (kind === "compacted" || kind === "compacting_failed") setCompacting(false);
+      } catch {
+        // Non-fatal — debug log already has the raw event.
+      }
+      return false;
     }
 
     if (isMessageEvent(eventName)) {
@@ -896,6 +918,15 @@ export function ChatPane({
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <StatusBadge status={status} />
+          {compacting && (
+            <span
+              className="inline-flex w-fit items-center gap-1.5 rounded border border-indigo-400 bg-indigo-950/40 px-2 py-1 font-mono text-xs font-medium text-indigo-100"
+              title="Compacting earlier conversation history to keep the prompt bounded. Takes a few seconds."
+            >
+              <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-300" />
+              compacting…
+            </span>
+          )}
           <button
             type="button"
             onClick={downloadChat}
@@ -905,7 +936,7 @@ export function ChatPane({
                 ? "Chat is empty — nothing to download yet"
                 : "Download the full chat transcript as a Markdown file"
             }
-            className="rounded border border-zinc-700 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-emerald-600 hover:bg-emerald-950/30 hover:text-emerald-300 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-zinc-700 disabled:hover:bg-transparent disabled:hover:text-zinc-300"
+            className="rounded border border-zinc-500 bg-zinc-800/60 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:border-emerald-500 hover:bg-emerald-950/40 hover:text-emerald-200 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-zinc-500 disabled:hover:bg-zinc-800/60 disabled:hover:text-zinc-100"
           >
             ↓ Download chat
           </button>
@@ -918,7 +949,7 @@ export function ChatPane({
               "are preserved — only the conversation history resets so the model " +
               "doesn't carry prior context."
             }
-            className="rounded border border-zinc-700 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-600 hover:bg-amber-950/30 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-40"
+            className="rounded border border-zinc-500 bg-zinc-800/60 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:border-amber-500 hover:bg-amber-950/40 hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {resettingChat ? "Starting…" : "↻ Reset chat"}
           </button>
@@ -931,18 +962,18 @@ export function ChatPane({
                 "Stop the current agent turn (soft cancel — in-flight tools " +
                 "finish cleanly). Use this if the agent went down the wrong path."
               }
-              className="rounded border border-red-700 bg-red-950/30 px-2 py-1 text-[10px] font-medium text-red-300 hover:border-red-500 hover:bg-red-950/60 hover:text-red-200 disabled:cursor-not-allowed disabled:opacity-40"
+              className="rounded border border-red-400 bg-red-900/70 px-2.5 py-1 text-xs font-semibold text-red-50 hover:border-red-300 hover:bg-red-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
             >
               {cancelling ? "Cancelling…" : "■ Cancel"}
             </button>
           )}
         </div>
-        <label className="flex items-center gap-1 text-[10px] text-zinc-500">
+        <label className="flex items-center gap-1.5 text-xs text-zinc-300">
           <input
             type="checkbox"
             checked={showDebug}
             onChange={(e) => setShowDebug(e.target.checked)}
-            className="h-3 w-3 accent-emerald-500"
+            className="h-3.5 w-3.5 accent-emerald-500"
           />
           Show tool calls / raw events
         </label>
@@ -1434,16 +1465,22 @@ function CopyableUrl({ url, variant = "block" }: { url: string; variant?: "inlin
 }
 
 function StatusBadge({ status }: { status: RunStatus }) {
+  // Each state pairs a saturated border with a near-white text. The
+  // previous palette used zinc-400 for idle/locked, which read as
+  // muted "disabled-ish" text against the dark surface — fine as
+  // chrome but easy to miss when actually scanning state. Bumping to
+  // zinc-100 keeps the badge legible while letting the colored
+  // states (emerald, amber, red) still own the active signal.
   const colors: Record<RunStatus, string> = {
-    locked: "border-zinc-700 text-zinc-400",
-    streaming: "border-emerald-700 text-emerald-300",
-    "awaiting-interrupt": "border-amber-700 text-amber-300",
-    idle: "border-zinc-700 text-zinc-400",
-    error: "border-red-700 text-red-300",
+    locked: "border-zinc-500 text-zinc-100 bg-zinc-800/60",
+    streaming: "border-emerald-500 text-emerald-200 bg-emerald-950/40",
+    "awaiting-interrupt": "border-amber-500 text-amber-200 bg-amber-950/40",
+    idle: "border-zinc-500 text-zinc-100 bg-zinc-800/60",
+    error: "border-red-500 text-red-200 bg-red-950/40",
   };
   return (
     <span
-      className={`inline-block w-fit rounded border px-2 py-1 font-mono text-[10px] ${colors[status]}`}
+      className={`inline-block w-fit rounded border px-2 py-1 font-mono text-xs font-medium ${colors[status]}`}
     >
       {status}
     </span>

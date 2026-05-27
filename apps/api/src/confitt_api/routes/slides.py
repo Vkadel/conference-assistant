@@ -822,5 +822,17 @@ async def reorder_slides(
 
     await session.commit()
 
-    refreshed = sorted(all_slides, key=lambda s: s.position)
+    # Re-query post-commit. The previous implementation re-used the
+    # in-memory ORM instances directly, but `session.commit()` expires
+    # all attributes — so `SlideResponse.model_validate(s)` triggered
+    # a lazy reload of `updated_at` (and any other unloaded column)
+    # outside the original greenlet context, raising MissingGreenlet.
+    # A fresh SELECT loads everything eagerly in the current request's
+    # async context.
+    refreshed_stmt = (
+        select(DeckSlide)
+        .where(DeckSlide.project_id == project_id)
+        .order_by(DeckSlide.position.asc())
+    )
+    refreshed = (await session.execute(refreshed_stmt)).scalars().all()
     return [SlideResponse.model_validate(s) for s in refreshed]

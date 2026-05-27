@@ -20,6 +20,8 @@ sometimes prime weaker models to mimic them, so we leave them out
 unless a failure mode is observed.
 """
 
+from typing import Any
+
 from deepagents.middleware.summarization import _DeepAgentsSummarizationMiddleware
 from deepagents.profiles.harness.harness_profiles import (
     HarnessProfile,
@@ -75,18 +77,25 @@ don't retry the same call hoping for a different answer.
 </reflect_on_tool_results>"""
 
 
+def _extra_middleware() -> list[Any]:
+    """Lazy factory — invoked at agent-build time, after settings load."""
+    from ...middleware import make_proactive_summarization  # noqa: PLC0415
+
+    return [make_proactive_summarization(f"ollama:{_KEY}")]
+
+
 def register() -> None:
     """Register the qwen3:32b harness profile with deepagents."""
     register_harness_profile(
         _KEY,
         HarnessProfile(
             system_prompt_suffix=_SUFFIX,
-            # Our `default_middleware()` adds a model-aware
-            # SummarizationMiddleware sized to qwen3's 40k context.
-            # Drop deepagents' default copy so the two don't collide.
-            # Must be the class (not the string "SummarizationMiddleware")
-            # because that name also matches langchain's public class —
-            # ambiguous string lookup would exclude both.
+            # Drop deepagents' built-in summarization (fires before_model,
+            # ignores per-model budgets) and replace with our proactive
+            # before_agent variant sized from `model_configs.py`. Must
+            # exclude by class — the string "SummarizationMiddleware"
+            # name is ambiguous with langchain's public class.
             excluded_middleware=frozenset({_DeepAgentsSummarizationMiddleware}),
+            extra_middleware=_extra_middleware,
         ),
     )

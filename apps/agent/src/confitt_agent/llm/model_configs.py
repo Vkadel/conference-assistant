@@ -38,31 +38,52 @@ class ModelConfig:
 
     Attributes:
         context_window: Maximum input tokens the model supports.
-            Reference value — not directly enforced. Used to derive
-            `summarization_threshold` defaults and to sanity-check that
-            `num_ctx` (when set) stays within capacity.
-        summarization_threshold: When the chat history reaches this
-            many tokens, `SummarizationMiddleware` compresses older
-            messages. Sized at ~70% of effective context so there's
-            headroom for the model's response.
+            Used to derive `summarization_threshold` and to sanity-check
+            that `num_ctx` (when set) stays within capacity.
+        summarization_fraction: Fire summarization when message-history
+            tokens reach `context_window * summarization_fraction`. 0.5
+            is the default — fires at half the model's headline context,
+            leaving the other half for the system prompt, tools, and
+            the model's response. Lower this for cost-sensitive models
+            where you want compaction earlier; raise it for models with
+            very deep context that rarely need it.
         num_ctx: Ollama-only. KV cache size to allocate per request.
-            `None` for non-Ollama providers (their server allocates
-            on its own). Bigger `num_ctx` = more VRAM and slower
-            prompt eval; pick the smallest value that fits expected
-            chat depth before summarization kicks in.
+            `None` for non-Ollama providers. Bigger `num_ctx` = more
+            VRAM and slower prompt eval; pick the smallest value that
+            fits expected chat depth.
         num_predict: Ollama-only. Maximum output tokens per turn.
-            `None` defers to the model's own default.
-        extras: Arbitrary kwargs forwarded to `init_chat_model()`.
-            Use for provider-specific levers (e.g. `reasoning=False`
-            to disable qwen3's thinking mode via the Ollama `think`
-            parameter). Empty by default — most models don't need any.
+        extras: Arbitrary kwargs forwarded to `init_chat_model()`. Use
+            for provider-specific levers (e.g. `reasoning=False` to
+            disable qwen3's thinking mode).
     """
 
     context_window: int
-    summarization_threshold: int
+    summarization_fraction: float = 0.5
     num_ctx: int | None = None
     num_predict: int | None = None
     extras: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def effective_context(self) -> int:
+        """The context size actually available per request.
+
+        For Ollama models with `num_ctx` explicitly set, this is the
+        configured allocation (smaller than the model card's max, sized
+        to fit our GPU). For everything else, this is the model card's
+        `context_window` — the host server allocates on its own.
+        """
+        return self.num_ctx if self.num_ctx is not None else self.context_window
+
+    @property
+    def summarization_threshold(self) -> int:
+        """Token count at which summarization fires.
+
+        Derived from `effective_context * summarization_fraction`. Using
+        the EFFECTIVE context (not the model card max) means an Ollama
+        model with `context_window=262 144` but `num_ctx=16 384` triggers
+        at 8 192, not at 131 072 — which would be unreachable.
+        """
+        return int(self.effective_context * self.summarization_fraction)
 
 
 # Fallback for unknown models — conservative enough that nothing breaks
@@ -70,7 +91,6 @@ class ModelConfig:
 # summarization fires early rather than letting truncation happen.
 _FALLBACK_CONFIG = ModelConfig(
     context_window=8192,
-    summarization_threshold=5500,
 )
 
 
@@ -82,15 +102,12 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
     # beta header needed. Haiku stays at 200K.
     "anthropic:claude-opus-4-7": ModelConfig(
         context_window=1_000_000,
-        summarization_threshold=700_000,
     ),
     "anthropic:claude-sonnet-4-6": ModelConfig(
         context_window=1_000_000,
-        summarization_threshold=700_000,
     ),
     "anthropic:claude-haiku-4-5": ModelConfig(
         context_window=200_000,
-        summarization_threshold=140_000,
     ),
     # ── OpenAI ───────────────────────────────────────────────────
     # Source: developers.openai.com/api/docs/models/gpt-5.4{,-mini}.
@@ -98,20 +115,37 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
     # above); mini stays at 400K. Both ship 128K max output.
     "openai:gpt-5.4": ModelConfig(
         context_window=1_000_000,
-        summarization_threshold=700_000,
     ),
     "openai:gpt-5.4-mini": ModelConfig(
         context_window=400_000,
-        summarization_threshold=280_000,
     ),
     # ── Google ───────────────────────────────────────────────────
     # Source: docs.cloud.google.com/vertex-ai/.../gemini/2-5-pro.
     # Gemini 2.5 Pro: 1,048,576 input / 65,536 output.
     "google_genai:gemini-2.5-pro": ModelConfig(
         context_window=1_048_576,
-        summarization_threshold=700_000,
     ),
-    # ── Ollama (local) ───────────────────────────────────────────
+    # ── Ollama Cloud (hosted via the local Ollama server using
+    #    `<model>:cloud` model id; transparent proxy to ollama.com) ──
+    # 1.6T-parameter MoE (49B activated), FP8 quantized, native 1M
+    # context, hosted in the US. capability list includes 'tools' and
+    # 'thinking' (opt-in, not default). Probed tool-call latency: ~1.6 s
+    # per call, ~2.5 s on a 25K-token prompt. Replaces qwen3:32b as the
+    # orchestrator's primary because:
+    #   - 26x more context (1M vs 30k effective on a 3090)
+    #   - dramatically cleaner tool-call discipline (no empty-content
+    #     failures, no placeholder UUID hallucinations)
+    #   - 100x+ faster wall-clock per call
+    # No `num_ctx` — cloud manages allocation. No `reasoning=False` —
+    # thinking is opt-in on this model.
+    "ollama:deepseek-v4-pro:cloud": ModelConfig(
+        context_window=1_048_576,
+        # 50% default → fires at 524 288 tokens of message history. With
+        # the system prompt + tools (~6K) added, per-call input peaks at
+        # ~530K before compaction kicks in. Adjust `summarization_fraction`
+        # if cost optimization matters more than retained context.
+    ),
+    # ── Ollama (local — kept for reference + offline fallback) ────
     # Source: `/api/show` on the Ollama server. The context_window
     # field is the model card maximum; `num_ctx` is what we actually
     # request — half-capacity by default to keep prompt eval fast on
@@ -119,23 +153,26 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
     # see KV-cache OOM.
     "ollama:qwen3:32b": ModelConfig(
         context_window=40_960,
-        # Trigger at ~60% of num_ctx — deliberately aggressive because
-        # a single tool result (e.g. 222 image analyses, 60k+ tokens)
-        # can overrun the cap in one shot. Earlier summarization is
-        # cheaper than another hallucination from truncation.
-        summarization_threshold=18_000,
-        # 30k is the EMPIRICAL VRAM CEILING on a single 3090 for this
-        # model — probed 2026-05-26, 32k OOMs the runner. Cannot raise
-        # further on this hardware; the durable fix is trimming what
-        # fills the prompt (state hygiene, tool result pagination),
-        # not raising the cap. See the "context overflow on multi-turn
-        # chat" follow-up.
+        # 50% default → fires at ~20K tokens. With the system prompt +
+        # tools (~6K), per-call input peaks at ~26K under our 30,720
+        # `num_ctx` ceiling. 30K is the EMPIRICAL VRAM CEILING on a
+        # single 3090 — 32K OOMs the runner. The durable fix for context
+        # pressure is trimming what fills the prompt (state hygiene,
+        # tool result pagination), not raising num_ctx.
         num_ctx=30_720,
         num_predict=2048,
+        # Disable qwen3's internal `<think>` chain. With reasoning=True
+        # (the default), qwen3 emits hundreds of thinking tokens before
+        # any visible output — and frequently hits its `done` reason
+        # mid-thought without ever producing content or a tool_call.
+        # Observed: 441 eval_tokens, empty content, no tool_calls on a
+        # request that should have dispatched theme-discovery-agent.
+        # `reasoning=False` on ChatOllama maps to Ollama's `think=false`
+        # in /api/chat options.
+        extras={"reasoning": False},
     ),
     "ollama:gemma4:31b": ModelConfig(
         context_window=262_144,
-        summarization_threshold=11_500,
         num_ctx=16_384,
         num_predict=2048,
     ),

@@ -44,18 +44,29 @@ and let the results inform you. Never claim search is unavailable.
 Do AT MOST four searches, total. Stay well under the per-run cap of
 15 Tavily / 8 Exa / 30 Jina extractions.
 
+Provider availability — this deployment varies. The runtime supplies
+the four providers (Tavily / Exa / Jina) but some may not be
+configured. If `web_search(mode="adjacent")` (Exa) or `fetch_url`
+(Jina) returns "EXA_API_KEY not set" or "JINA_API_KEY not set",
+SKIP that step entirely on subsequent calls — do NOT retry. The
+absence of a key is a config decision, not a transient failure.
+Tavily lateral search is the primary engine; the others are nice-to-
+have for richness.
+
   1. `web_search(query="<conference> <year> recap", mode="lateral", limit=5)`
-     — pulls likely recap blogs and post-conference write-ups.
+     — Tavily lateral. Pulls likely recap blogs and post-conference write-ups.
 
   2. `web_search(query="<conference> <year> keynote themes", mode="lateral", \
-limit=5)` — pulls themes and speaker analysis.
+limit=5)` — Tavily lateral. Pulls themes and speaker analysis.
 
   3. `web_search(query="conferences similar to <conference> <year>", \
 mode="adjacent", limit=5)` — Exa neural similarity for cross-conference \
-signal.
+signal. If Exa isn't configured, skip this step rather than retry.
 
   4. For up to 3 of the most promising URLs above, call `fetch_url(url)`
-     to extract their content as markdown.
+     to extract their content as markdown via Jina. If Jina isn't
+     configured, skip this step — Tavily's snippets are usually enough
+     for a one-paragraph extract per URL.
 
 # Output
 

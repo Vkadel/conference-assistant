@@ -615,16 +615,75 @@ def _normalize_event(event: Any) -> dict[str, Any]:  # noqa: ANN401  # SDK type 
     treated anything non-dict as `{"raw": str(event)}`, which buried
     the `__interrupt__` marker inside an opaque repr — propose_themes
     interrupts were never detected.
+
+    Also re-tags SummarizationMiddleware compaction output as a
+    `compaction` event (instead of the default `messages/*`) so every
+    downstream — SSE proxy, REST trajectory poller, transcript replay
+    — sees the same distinct shape and the chat UI can ignore them
+    uniformly.
     """
     if isinstance(event, dict):
-        return event
-    if hasattr(event, "event") and hasattr(event, "data"):
-        return {
+        payload = event
+    elif hasattr(event, "event") and hasattr(event, "data"):
+        payload = {
             "event": getattr(event, "event", None),
             "data": getattr(event, "data", None),
             "id": getattr(event, "id", None),
         }
-    return {"raw": str(event)}
+    else:
+        return {"raw": str(event)}
+
+    if _is_summarization_message(payload):
+        return {
+            "event": "compaction",
+            "data": {"reason": "summarization", "original_event": payload.get("event")},
+            "id": payload.get("id"),
+        }
+    return payload
+
+
+# Markers that identify langchain's SummarizationMiddleware compaction
+# output. The middleware's `summary_prompt` is a hardcoded template that
+# instructs the LLM to produce a "## SESSION INTENT / SUMMARY / ARTIFACTS
+# / NEXT STEPS" block. That block enters the message stream as a
+# synthetic AI message — content-correct for the model, but UX-wrong:
+# the user sees it as a fresh assistant reply when it's actually internal
+# context-compaction. We match by content prefix because the middleware
+# does NOT mark its output with structural metadata that we could key on.
+_SUMMARIZATION_MARKERS: tuple[str, ...] = (
+    "Here is a summary of the conversation to date:",
+    "## SESSION INTENT",
+)
+
+
+def _is_summarization_message(payload: dict[str, Any]) -> bool:
+    """Return True if this payload is a SummarizationMiddleware compaction.
+
+    Inspects `messages/partial` and `messages/complete` events for the
+    AI-typed message whose content starts with the compaction template.
+    Anything else (tool messages, real assistant replies, user messages)
+    returns False — i.e. the default is "this is a real message, ship it".
+    """
+    event_kind = str(payload.get("event") or "")
+    if not event_kind.startswith("messages"):
+        return False
+    data = payload.get("data")
+    # `messages/partial` and `messages/complete` use a list of message
+    # dicts as the data payload; `messages` (singular) sometimes uses a
+    # single dict. Normalize to a list.
+    candidates = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
+    for msg in candidates:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("type") != "ai":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, str):
+            continue
+        head = content[:200]
+        if any(marker in head for marker in _SUMMARIZATION_MARKERS):
+            return True
+    return False
 
 
 # Keepalive cadence for SSE streams during long sub-agent dispatches.
