@@ -68,12 +68,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "embedded agent: AsyncPostgresSaver (encryption disabled — set LANGGRAPH_AES_KEY)"
         )
 
+    from . import agent_client  # noqa: PLC0415  # local import
+
     async with AsyncPostgresSaver.from_conn_string(conn_string) as saver:
         if serde is not None:
             saver.serde = serde
         await saver.setup()
         app.state.checkpointer = saver
         app.state.agent = build_agent(checkpointer=saver)
+        # Publish to the module-level agent_client so the route layer
+        # (which doesn't have direct app.state access without Depends)
+        # can call stream_run / resume_run / cancel without HTTP hops.
+        agent_client.bind_embedded(app.state.agent, saver)
         _log.info("embedded agent: ready, serving chat from :8000")
         try:
             yield

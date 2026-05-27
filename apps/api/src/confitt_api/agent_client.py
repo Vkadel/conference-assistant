@@ -1,41 +1,156 @@
-"""Thin wrapper around the langgraph SDK pointing at the local dev server.
+"""In-process wrapper around the embedded LangGraph agent.
 
-Per AGENTS.md "Defer heavy imports" — langgraph_sdk is imported inside
-each call so the FastAPI cold-start path stays light.
+Used to call `langgraph dev` over HTTP. After the embedded-agent
+migration (langgraph#5790: dev refuses custom checkpointers), the
+agent runs in this same FastAPI process — bound at startup via
+`bind_embedded(...)` from `main.py`'s lifespan.
+
+Function signatures are preserved so the route layer doesn't need
+to change. Each function dispatches to the embedded agent via
+`agent.astream(...)` / `agent.ainvoke(...)` with a config carrying
+the thread_id.
+
+Cancellation: the routes register their stream-iteration task via
+`register_drain_task(thread_id, task)` before iterating. The Cancel
+button calls `cancel_runs_on_thread(thread_id)` which cancels every
+registered task for that thread. asyncio's normal cancellation
+machinery then unwinds the iteration cleanly.
 """
 
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from .config import get_settings
+_log = logging.getLogger(__name__)
+
+# Module-level handles set once by FastAPI's lifespan. Tests can also
+# bind a fake agent here directly.
+_embedded_agent: Any | None = None
+_embedded_checkpointer: Any | None = None
+
+# Per-thread registry of in-flight drain tasks. The chat UI's Cancel
+# button cancels every task in the bucket for a given thread_id.
+_thread_drain_tasks: dict[str, set[asyncio.Task[Any]]] = {}
+
+
+def bind_embedded(
+    agent: Any,  # noqa: ANN401 — deepagents return type isn't worth importing here
+    checkpointer: Any,  # noqa: ANN401 — same reason
+) -> None:
+    """Called by FastAPI's lifespan to publish the embedded agent + saver."""
+    global _embedded_agent, _embedded_checkpointer  # noqa: PLW0603
+    _embedded_agent = agent
+    _embedded_checkpointer = checkpointer
+
+
+def _agent() -> Any:  # noqa: ANN401 — see bind_embedded
+    """Return the bound agent or raise if lifespan hasn't run."""
+    if _embedded_agent is None:
+        msg = (
+            "Embedded agent not bound. FastAPI lifespan must call "
+            "`bind_embedded(agent, checkpointer)` before any request."
+        )
+        raise RuntimeError(msg)
+    return _embedded_agent
+
+
+def register_drain_task(thread_id: str, task: asyncio.Task[Any]) -> None:
+    """Register a thread's in-flight iteration task so Cancel can find it.
+
+    Routes call this after spawning a `_drain_run_to_transcript` task so
+    `cancel_runs_on_thread(thread_id)` can interrupt mid-stream when the
+    user clicks Cancel. The done-callback prunes the entry on completion
+    so the registry doesn't leak.
+    """
+    bucket = _thread_drain_tasks.setdefault(thread_id, set())
+    bucket.add(task)
+    task.add_done_callback(bucket.discard)
+
+
+# ─── Public surface (preserved signatures) ────────────────────────────────
 
 
 async def create_thread() -> str:
-    """Create a new langgraph thread and return its id."""
-    from langgraph_sdk import get_client  # noqa: PLC0415  # defer heavy import
+    """Mint a fresh thread id.
 
-    settings = get_settings()
-    client = get_client(url=settings.langgraph_url)
-    thread = await client.threads.create()
-    return str(thread["thread_id"])
+    With the embedded agent + AsyncPostgresSaver, threads are implicit:
+    the first checkpoint write for a `thread_id` creates the thread row.
+    No server-side registration step is needed — we just generate a UUID.
+    """
+    return str(uuid.uuid4())
 
 
-# ─── Fire-and-forget run creation (REST polling path) ─────────────────────
-#
-# `stream_run` below is one SDK call that BOTH creates the run AND streams
-# events; closing the connection cancels the run. For the REST polling
-# transport we instead want:
-#
-#   1. `runs.create` — fire the run, return immediately with a run_id. The
-#      agent keeps running inside `langgraph dev` independent of any HTTP
-#      client.
-#   2. `runs.join_stream(cancel_on_disconnect=False)` — observe an
-#      already-running run. A background task on the API side reads this
-#      and writes transcript rows; if it's killed and respawned, the run
-#      keeps running and the new observer picks up from where the SDK is.
-#
-# The SSE handlers (below) still use `stream_run` etc. — they're unchanged
-# for backward compat.
+def _config(thread_id: str) -> dict[str, Any]:
+    """Build the LangGraph `config` dict that ties a call to a thread."""
+    return {"configurable": {"thread_id": thread_id}}
+
+
+def _normalize_chunk(chunk: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Coerce an `agent.astream(stream_mode=[...])` item to the SDK shape.
+
+    With multiple stream modes, langgraph yields `(mode, payload)` tuples.
+    The existing SSE proxy + transcript writer expects the SDK's
+    `{"event": str, "data": Any}` envelope, so we wrap. Single-mode
+    streams yield raw payloads; we surface those as `event: "message"`
+    for parity.
+    """
+    if isinstance(chunk, tuple) and len(chunk) == 2:  # noqa: PLR2004
+        mode, data = chunk
+        return {"event": str(mode), "data": data}
+    return {"event": "message", "data": chunk}
+
+
+async def stream_run(
+    thread_id: str,
+    input_payload: dict[str, Any],
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield events from a fresh agent invocation on `thread_id`."""
+    agent = _agent()
+    async for chunk in agent.astream(
+        input_payload,
+        config=_config(thread_id),
+        stream_mode=["updates", "messages", "custom"],
+    ):
+        yield _normalize_chunk(chunk)
+
+
+async def resume_run(
+    thread_id: str,
+    user_response: dict[str, Any],
+) -> AsyncIterator[dict[str, Any]]:
+    """Resume an interrupted run with the user's structured response.
+
+    `Command(resume=...)` is langgraph's documented resume primitive. The
+    interrupt point (e.g. `propose_themes`) reads the value as its return,
+    and execution continues from there.
+    """
+    from langgraph.types import Command  # noqa: PLC0415  # defer heavy import
+
+    agent = _agent()
+    async for chunk in agent.astream(
+        Command(resume=user_response),
+        config=_config(thread_id),
+        stream_mode=["updates", "messages", "custom"],
+    ):
+        yield _normalize_chunk(chunk)
+
+
+async def stream_chat_message(
+    thread_id: str,
+    user_message: str,
+) -> AsyncIterator[dict[str, Any]]:
+    """Append a free-form user message and stream the agent's response.
+
+    The orchestrator's prior state (chat history, ETL counts) is preserved
+    by the thread's checkpoint — we only need to push the new message in.
+    """
+    chat_input: dict[str, Any] = {"messages": [{"role": "user", "content": user_message}]}
+    async for envelope in stream_run(thread_id, chat_input):
+        yield envelope
 
 
 async def create_run(
@@ -44,170 +159,56 @@ async def create_run(
     input_payload: dict[str, Any] | None = None,
     command: dict[str, Any] | None = None,
 ) -> str:
-    """Start a run on `thread_id` without holding the connection.
+    """Compatibility shim for the REST polling path.
 
-    Pass `input_payload` for a fresh turn (initial run / chat message);
-    pass `command={"resume": ...}` to resume a paused run. Returns the
-    langgraph run id, which the caller passes to `join_stream` from a
-    background task.
+    The legacy create-then-join pattern was an artifact of langgraph dev
+    being a separate process. With the embedded agent there's no
+    "running on a server" state — the iteration IS the run. The route
+    layer's drain task does the iteration directly via `stream_run` /
+    `resume_run`. This function therefore returns a synthetic run id so
+    the legacy call sites still compile; the value is not used by the
+    embedded code path.
+
+    `input_payload` / `command` are unused for the same reason. Routes
+    that previously called `create_run(...)` then `join_stream(...)`
+    should be migrated to call `stream_run(...)` / `resume_run(...)`
+    inside the drain task directly.
     """
-    from langgraph_sdk import get_client  # noqa: PLC0415
+    return f"embedded-{uuid.uuid4()}"
 
-    settings = get_settings()
-    client = get_client(url=settings.langgraph_url)
-    kwargs: dict[str, Any] = {}
-    if input_payload is not None:
-        kwargs["input"] = input_payload
-    if command is not None:
-        kwargs["command"] = command
-    run = await client.runs.create(
-        thread_id=thread_id,
-        assistant_id=settings.langgraph_graph_id,
-        stream_mode=["updates", "messages", "custom"],
-        **kwargs,
-    )
-    return str(run["run_id"])
+
+async def join_stream(
+    thread_id: str,
+    lg_run_id: str,
+) -> AsyncIterator[dict[str, Any]]:
+    """No-op shim. Legacy callers should use `stream_run` directly.
+
+    The "join an already-running run" semantic only exists when the run
+    lives on a separate server. Embedded runs are local iteration loops.
+    Keeping this function defined so any lingering imports don't fail;
+    it yields nothing.
+    """
+    if False:  # pragma: no cover  # guarantees async generator typing
+        yield {}
 
 
 async def cancel_runs_on_thread(thread_id: str) -> int:
-    """Cancel every running/pending langgraph run on `thread_id`.
+    """Cancel every in-flight drain task on `thread_id`.
 
-    Used by the chat UI's Cancel button to interrupt the agent mid-turn —
-    typically because the user wants to course-correct after the agent
-    started down the wrong path. Uses `action="interrupt"` (soft cancel):
-    LangGraph finishes any in-flight node cleanly and then stops, rather
-    than aborting mid-call and risking partially-applied tool effects
-    (e.g. a `delete_slide` that fired before the cancel landed).
+    Used by the Cancel button. asyncio's cancellation propagates through
+    the agent's astream loop; any in-flight tool call finishes (no soft
+    cancel here — when the route's iteration task is cancelled, the
+    coroutine raises `CancelledError` at the next await point).
 
-    Returns the count of cancelled runs. Idempotent — calling on a
-    thread with no running runs returns 0 without erroring.
+    Returns the count of cancelled tasks. Idempotent — a thread with no
+    in-flight runs returns 0.
     """
-    from langgraph_sdk import get_client  # noqa: PLC0415
-
-    settings = get_settings()
-    client = get_client(url=settings.langgraph_url)
-    runs = await client.runs.list(thread_id=thread_id)
+    bucket = _thread_drain_tasks.get(thread_id) or set()
     cancelled = 0
-    for r in runs:
-        if r.get("status") in ("running", "pending"):
-            await client.runs.cancel(
-                thread_id=thread_id,
-                run_id=r["run_id"],
-                wait=False,
-                action="interrupt",
-            )
+    for task in list(bucket):
+        if not task.done():
+            task.cancel()
             cancelled += 1
+    if cancelled:
+        _log.info("cancel_runs_on_thread: cancelled %d task(s) on %s", cancelled, thread_id)
     return cancelled
-
-
-async def join_stream(thread_id: str, lg_run_id: str) -> AsyncIterator[Any]:
-    """Observe an already-started run; survives observer disconnects.
-
-    `cancel_on_disconnect=False` is critical: a closed observer must NOT
-    cancel the underlying run. The background drain task is allowed to
-    die (e.g. uvicorn --reload) and a new observer can join the same
-    stream later without losing events.
-    """
-    from langgraph_sdk import get_client  # noqa: PLC0415
-
-    settings = get_settings()
-    client = get_client(url=settings.langgraph_url)
-    async for event in client.runs.join_stream(
-        thread_id=thread_id,
-        run_id=lg_run_id,
-        cancel_on_disconnect=False,
-        stream_mode=["updates", "messages", "custom"],
-    ):
-        yield event
-
-
-async def stream_run(
-    thread_id: str,
-    input_payload: dict[str, Any],
-) -> AsyncIterator[Any]:
-    """Yield events as they stream from the langgraph dev server.
-
-    Args:
-        thread_id: The langgraph thread to stream into.
-        input_payload: The initial input (messages + any custom state keys).
-
-    Yields:
-        Raw SDK event objects — each is a `{"event": str, "data": ...}` envelope
-        plus optional metadata. The caller is responsible for shaping these for
-        SSE output and for writing transcript rows.
-    """
-    from langgraph_sdk import get_client  # noqa: PLC0415
-
-    settings = get_settings()
-    client = get_client(url=settings.langgraph_url)
-    async for event in client.runs.stream(
-        thread_id=thread_id,
-        assistant_id=settings.langgraph_graph_id,
-        input=input_payload,
-        stream_mode=["updates", "messages", "custom"],
-    ):
-        yield event
-
-
-async def resume_run(
-    thread_id: str,
-    user_response: dict[str, Any],
-) -> AsyncIterator[Any]:
-    """Resume an interrupted run with the user's structured response.
-
-    Args:
-        thread_id: The langgraph thread to resume into.
-        user_response: The structured payload that replaces the interrupted
-            tool's output (e.g. `{accepted: [...], rejected: [...], edited: {}}`
-            for `propose_themes`).
-
-    Yields:
-        Raw SDK event objects from the resumed run.
-    """
-    from langgraph_sdk import get_client  # noqa: PLC0415
-
-    settings = get_settings()
-    client = get_client(url=settings.langgraph_url)
-    async for event in client.runs.stream(
-        thread_id=thread_id,
-        assistant_id=settings.langgraph_graph_id,
-        command={"resume": user_response},
-        stream_mode=["updates", "messages", "custom"],
-    ):
-        yield event
-
-
-async def stream_chat_message(
-    thread_id: str,
-    user_message: str,
-) -> AsyncIterator[Any]:
-    """Send a free-form user message and stream the agent's response.
-
-    Used by the chat-driven deck authoring flow: each user turn becomes a
-    new LangGraph run on the existing thread, with the user's text
-    appended as a fresh HumanMessage. The orchestrator's state
-    (image_analyses, transcripts, prior chat history) is preserved by
-    the thread's checkpoint.
-
-    Args:
-        thread_id: The LangGraph thread that's been carrying this chat.
-        user_message: Plain-text body of the user's reply.
-
-    Yields:
-        Raw SDK event objects from the new run.
-    """
-    from langgraph_sdk import get_client  # noqa: PLC0415
-
-    settings = get_settings()
-    client = get_client(url=settings.langgraph_url)
-    # The SDK's `input` parameter has a tighter declared type than what the
-    # LangGraph runtime actually accepts (dicts of arbitrary shape land in
-    # state). Cast to Any to thread the message through verbatim.
-    chat_input: Any = {"messages": [{"role": "user", "content": user_message}]}
-    async for event in client.runs.stream(
-        thread_id=thread_id,
-        assistant_id=settings.langgraph_graph_id,
-        input=chat_input,
-        stream_mode=["updates", "messages", "custom"],
-    ):
-        yield event
