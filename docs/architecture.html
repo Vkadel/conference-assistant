@@ -163,7 +163,7 @@
   <text class="label" x="660" y="228">Ollama (LAN GPU)</text>
   <text class="sub" x="660" y="246">qwen3:32b · gemma4:31b</text>
   <text class="sub" x="660" y="262">/api/chat · /api/show</text>
-  <text class="port" x="540" y="295">10.168.168.107:11434</text>
+  <text class="port" x="540" y="295">$OLLAMA_HOST:11434</text>
 
   <!-- arrows -->
   <line class="arrow"      x1="240" y1="80"  x2="365" y2="80"/>
@@ -201,7 +201,7 @@
     <tr><td>Agent</td><td>LangChain <code>deepagents</code> embedded in FastAPI lifespan (with AsyncPostgresSaver checkpointer)</td><td>in-process with API on :8000</td><td><span class="filepath">apps/agent/</span> (graph) + <span class="filepath">apps/api/.../main.py:lifespan</span> (host)</td></tr>
     <tr><td>Agent (optional Studio)</td><td>same <code>deepagents</code> graph via <code>langgraph dev</code> — in-memory checkpointer, used for graph debugging / Studio UI</td><td><code>make dev-langgraph</code> · :2024</td><td>same source; alt runtime</td></tr>
     <tr><td>Storage</td><td>Postgres 16 + pgvector</td><td>docker-compose, port 5432</td><td><span class="filepath">docker-compose.yml</span></td></tr>
-    <tr><td>LLM (primary)</td><td>Ollama on LAN — qwen3:32b currently</td><td><code>http://10.168.168.107:11434</code></td><td>configured in <span class="filepath">apps/agent/.env</span></td></tr>
+    <tr><td>LLM (primary)</td><td>Ollama on LAN — qwen3:32b currently</td><td><code>$OLLAMA_HOST:11434</code> (e.g. <code>http://&lt;your-lan-ip&gt;:11434</code>)</td><td>configured in <span class="filepath">apps/agent/.env</span></td></tr>
   </tbody>
 </table>
 

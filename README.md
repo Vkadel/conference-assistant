@@ -54,7 +54,7 @@ First-run also downloads a ~1.5 GB Whisper model from Hugging Face (`distil-larg
 
 ```bash
 # 1. Clone + install
-git clone https://github.com/YOUR-ORG/confitt.git && cd confitt
+git clone https://github.com/Vkadel/conference-assistant.git && cd conference-assistant
 pnpm install                       # frontend deps
 uv sync --all-groups               # python deps (API + agent)
 
@@ -269,4 +269,4 @@ pnpm --filter web test:e2e:agent    # the full agent E2E (~5 min, ~$0.50)
 
 **Contributing:** PRs welcome. Required reading before opening one: [`AGENTS.md`](AGENTS.md), most recent `docs/handoff-*.md`. Tests + lint must pass per-app. Conventional Commits format (see `git log` for examples).
 
-**Issues:** [github.com/YOUR-ORG/confitt/issues](https://github.com/YOUR-ORG/confitt/issues)
+**Issues:** [github.com/Vkadel/conference-assistant/issues](https://github.com/Vkadel/conference-assistant/issues)
