@@ -70,6 +70,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
 
     from . import agent_client  # noqa: PLC0415  # local import
+    from .cleanup import periodic_cleanup_task  # noqa: PLC0415
 
     async with AsyncPostgresSaver.from_conn_string(conn_string) as saver:
         if serde is not None:
@@ -82,10 +83,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # can call stream_run / resume_run / cancel without HTTP hops.
         agent_client.bind_embedded(app.state.agent, saver)
         _log.info("embedded agent: ready, serving chat from :8000")
-        try:
-            yield
-        finally:
-            _log.info("embedded agent: shutting down")
+
+        # Spin up the periodic thread-cleanup background task. Runs a
+        # catch-up cleanup immediately at startup, then every
+        # `thread_cleanup_interval_hours`. Auto-cancels on lifespan exit.
+        async with periodic_cleanup_task(
+            saver,
+            ttl_days=settings.thread_ttl_days,
+            interval_hours=settings.thread_cleanup_interval_hours,
+        ):
+            _log.info(
+                "cleanup task: ttl=%dd, interval=%dh — running catch-up now",
+                settings.thread_ttl_days,
+                settings.thread_cleanup_interval_hours,
+            )
+            try:
+                yield
+            finally:
+                _log.info("embedded agent: shutting down")
 
 
 app = FastAPI(

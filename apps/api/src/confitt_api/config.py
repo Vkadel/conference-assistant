@@ -81,6 +81,27 @@ class Settings(BaseSettings):
             "the API process can be launched from any cwd."
         ),
     )
+    thread_ttl_days: int = Field(
+        default=3,
+        alias="CONFITT_THREAD_TTL_DAYS",
+        description=(
+            "Threads (agent_runs + langgraph checkpoint rows) older than "
+            "this many days are deleted by the background cleanup task. "
+            "Default 3 — prototype phase, conversations don't usually "
+            "stay relevant past that. Raise for long-running deck-authoring "
+            "sessions, lower to control DB growth."
+        ),
+    )
+    thread_cleanup_interval_hours: int = Field(
+        default=6,
+        alias="CONFITT_THREAD_CLEANUP_INTERVAL_HOURS",
+        description=(
+            "How often the background cleanup task wakes up. The first "
+            "run fires immediately at app startup (catch-up); subsequent "
+            "runs fire every `interval_hours`. 6 = 4x per day, plenty for "
+            "the prototype's churn rate."
+        ),
+    )
 
 
 def _sync_anthropic_key_to_environ(settings: Settings) -> None:
