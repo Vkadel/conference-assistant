@@ -4,13 +4,13 @@
 
 Confitt turns an attendee's raw conference artifacts (slide photos, voice memos, written notes) plus external coverage into an audience-tailored deck organized around 2–3 insights — not a chronological recap. The product is a web app where a user logs in, uploads media + reference links for a conference they attended, and converses with an agent that asks clarifying questions and proposes themes as it works. When the agent needs input and the user is away, it notifies them by email so they can return and respond.
 
-This plan establishes the monorepo, the agentic core (LangChain `deepagents`), the AWS landing zone, and a thin v1 of the product spine: ingest → external context → theme discovery → deck draft. The `vkadel1111/conference-assistant` repo is a green field; all scaffolding is created on branch `claude/confitt-agentic-platform-BjFkF`.
+This plan establishes the monorepo, the agentic core (LangChain `deepagents`), the AWS landing zone, and a thin v1 of the product spine: ingest → external context → theme discovery → deck draft. The `Vkadel/conference-assistant` repo is a green field; all scaffolding is created on the initial setup branch.
 
 ## Decisions (locked in this round)
 
 | Area | Choice |
 |---|---|
-| Repo | Monorepo, Nx workspace, branch `claude/confitt-agentic-platform-BjFkF` |
+| Repo | Monorepo, Nx workspace |
 | Frontend | Next.js (App Router) + TypeScript — chosen as lowest-maintenance React option in 2026 (large community, first-class WorkOS AuthKit support, defaults handle SSR/routing/data fetching) |
 | API | FastAPI (Python 3.13) |
 | Agent runtime | LangChain `deepagents` (**v0.6+**) on **LangGraph Cloud Plus** (managed, Stage 1). Self-hosted path retained in Terraform (`compute/langgraph_self_hosted/`) and activated only when an enterprise customer demands single-tenant deployment (Stage 3). Rationale: solo-engineer leverage — managed buys back 5–10 ops hours/month and gives LangGraph Studio for free, which is the primary tool for diagnosing bad-deck runs without tailing CloudWatch. |
